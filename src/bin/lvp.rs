@@ -2,8 +2,9 @@
 //!
 //! Usage: `lvp [OPTIONS] [MEDIA] [SUBS] [EXTRA...]`
 //! First positional arg = media, second = subtitle file, rest = playlist.
-//! Same window and JSON control protocol as `livelink player-ui`, without
-//! requiring the LiveLink server.
+//! With no media, the native Rust video-library browser opens automatically;
+//! press `d` to toggle it at any time. Same window and JSON control protocol
+//! as `livelink player-ui`, without requiring the LiveLink server.
 
 use clap::Parser;
 
@@ -32,7 +33,18 @@ fn main() -> Result<(), String> {
     .with_thread_ids(false)
     .init();
 
-  let args = Args::parse();
+  let mut args = Args::parse();
+  // `lvp` is the local-player entry point. With no media to play, open the
+  // native Rust video library immediately; media arguments still go straight
+  // to playback, and the library remains available with the `d` hotkey.
+  let has_initial_media = args.player.media.is_some()
+    || !args.player.url.is_empty()
+    || args.player.dir.is_some()
+    || args.player.playlist.is_some()
+    || !args.player.extra.is_empty();
+  if !has_initial_media {
+    args.player.browser = true;
+  }
   let config =
     livelink::config::ConfigLoader::with_base_path(&args.config_dir).load();
   let rt = tokio::runtime::Builder::new_current_thread()

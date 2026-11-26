@@ -4,12 +4,16 @@
 //! (`control`) lets the LiveLink server or scripts drive playback.
 
 pub mod app;
+pub mod browser;
 pub mod control;
+pub mod external;
+pub mod library;
 pub mod reading;
 pub mod sources;
 pub mod settings;
 pub mod srs;
 pub mod subtitle;
+pub mod tracker;
 pub mod whisper_subs;
 
 use std::path::{Path, PathBuf};
@@ -25,6 +29,10 @@ pub struct PlayerWindowConfig {
     pub screen_cfg: ScreenConfig,
     /// URLs and/or local media file paths, in play order.
     pub playlist: Vec<String>,
+    /// Open the native local-video library instead of the playback screen.
+    pub start_in_browser: bool,
+    /// Root directory for the native local-video library.
+    pub library_dir: Option<PathBuf>,
     /// External subtitle files/URLs attached to every loaded media.
     pub subtitles: Vec<String>,
     /// Directory holding `player-ui.toml`.

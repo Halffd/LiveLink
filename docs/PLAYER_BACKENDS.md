@@ -52,6 +52,78 @@ would silently do nothing. `player_ops.rs` therefore branches on
 `window_playback()` and forwards — both paths are exercised by unit tests
 that check the generated JSON lines.
 
+## Local video library in `lvp`
+
+The standalone `lvp` window includes a native Rust/egui video library browser.
+It has no JavaScript or webview layer:
+
+- `lvp` opens the library automatically when no media argument is supplied.
+- `lvp --library /path/to/videos` selects a different library root.
+  `lvp --browser` opens the library even when media was supplied.
+- Press `d` at any time to toggle the library; the 📁 button and the
+  right-click menu provide the same action.
+- Search covers the complete library. Click a card to inspect it, then use
+  **Play selected video**, press Enter, or double-click it.
+- Sidecar `.srt`, `.vtt`, `.ass`, and `.ssa` files are matched automatically,
+  attached to the video, and shown in the existing subtitle-list side rail.
+
+### Episode history and playback state
+
+Library state is stored atomically in `<config-dir>/player-library.json`.
+Media identity uses canonical paths, so moving between library views does not
+depend on filenames alone.
+
+- **Continue** lists partially played episodes. Reopening one seeks to its
+  saved position.
+- **History** lists tracked episodes newest first.
+- **Planned**, **Watched**, and **Dropped** filter explicit episode status.
+  Playback progress remains separate from an explicit user status.
+- Playback progress is checkpointed while a local file plays. Reaching EOF
+  marks an episode watched unless the user explicitly chose another status.
+- Search understands common forms such as `Frieren S01E02`,
+  `Frieren Episode 2`, `Frieren E02`, and `Frieren - 02`.
+
+Episode-search shortcuts follow Animebook behavior:
+
+- `O` opens an episode-aware Desuarchive search using inferred series and
+  episode.
+- `Alt+O` opens the episode dialog with editable title and episode fields.
+- `Shift+O` opens the same dialog for a title override while preserving the
+  inferred episode.
+- `Y` toggles visibility of the **← Videos** button.
+
+The details panel can open the containing folder and search Reddit,
+X/Twitter, the 4chan archive, and Desuarchive. **Find 4chan threads** queries
+Desuarchive's archive API in a worker thread and ranks episode-specific
+threads first.
+
+### AniList and MyAnimeList
+
+Tracker credentials are optional. Enter them in **Player settings → Anime
+trackers**, or use these environment overrides:
+
+- `LIVELINK_ANILIST_TOKEN`
+- `LIVELINK_MAL_CLIENT_ID`
+- `LIVELINK_MAL_TOKEN`
+
+Settings persist in `<config-dir>/player-ui.toml`; environment values take
+precedence. Tokens saved in the TOML file are plaintext, so protect that file
+or keep credentials in environment variables. AniList title search works with
+its public API. Reading and writing list entries requires the corresponding
+credentials.
+
+For each local series:
+
+1. Search AniList or MyAnimeList from the details panel.
+2. Select returned title to link its media ID.
+3. Use **Sync AniList** or **Sync MAL** to push local watched progress and
+   series status.
+4. Use **Pull AniList** or **Pull MAL** to apply remote progress to linked
+   local episodes.
+
+Tracker requests run outside the UI thread and use finite connect and request
+timeouts.
+
 ## Choosing
 
 - Want the learning features (whisper panel, reading mode, SRS notes,

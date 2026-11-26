@@ -245,6 +245,10 @@ pub struct PlayerUiCommand {
   pub playlist: Option<String>,
   #[arg(long, help = "Play media files from this directory (sorted by name, not recursive)")]
   pub dir: Option<String>,
+  #[arg(long, help = "Open the native local-video library at startup")]
+  pub browser: bool,
+  #[arg(long, value_name = "DIR", help = "Root directory for the native local-video library")]
+  pub library: Option<String>,
   #[arg(long, help = "Resolve stream URLs via streamlink at this quality (best, worst, 720p, ...)")]
   pub quality: Option<String>,
   #[arg(long, help = "Window x position")]
@@ -532,6 +536,8 @@ pub async fn run_player_window(
   crate::player_ui::run(crate::player_ui::PlayerWindowConfig {
     screen_cfg,
     playlist: urls,
+    start_in_browser: cmd.browser,
+    library_dir: cmd.library.as_ref().map(std::path::PathBuf::from),
     subtitles,
     config_dir: std::path::PathBuf::from(config_dir),
     control_port,
@@ -1279,6 +1285,9 @@ mod tests {
             "list.txt",
             "--dir",
             "/tmp/media",
+            "--browser",
+            "--library",
+            "/tmp/videos",
             "--quality",
             "720p",
             "--x",
@@ -1305,6 +1314,8 @@ mod tests {
                 assert_eq!(cmd.url.len(), 2);
                 assert_eq!(cmd.playlist.as_deref(), Some("list.txt"));
                 assert_eq!(cmd.dir.as_deref(), Some("/tmp/media"));
+                assert!(cmd.browser);
+                assert_eq!(cmd.library.as_deref(), Some("/tmp/videos"));
                 assert_eq!(cmd.quality.as_deref(), Some("720p"));
                 assert_eq!(cmd.x, Some(100));
                 assert_eq!(cmd.y, Some(50));

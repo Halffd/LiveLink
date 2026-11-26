@@ -163,6 +163,20 @@ pub struct PlayerApp {
     mpv: Option<MpvVideo>,
     playlist: Vec<String>,
     index: usize,
+    /// Native local-video library browser.
+    browser: super::browser::VideoBrowser,
+    /// Whether the video-library browser owns the window.
+    browser_open: bool,
+    /// Whether playback was active when the library opened (resume on close).
+    browser_was_playing: bool,
+    /// Whether the current video was selected from the local library.
+    from_library: bool,
+    /// Last local playback progress checkpoint.
+    last_progress_save: Instant,
+    /// Resume position to apply after mpv reports the next file loaded.
+    pending_resume: Option<f64>,
+    /// Whether library back button is visible in playback overlay.
+    back_button_visible: bool,
     /// External subtitle files/URLs re-attached when each file loads.
     subtitles: Vec<String>,
     settings: PlayerUiSettings,
@@ -374,11 +388,24 @@ impl PlayerApp {
         crate::player_ui::reading::init_from_config_dir(&window.config_dir);
 
         let (post_tx, post_rx) = std::sync::mpsc::channel();
+        let tracker_credentials =
+            super::tracker::TrackerCredentials::from_player_settings(&settings);
 
         let mut app = Self {
             mpv,
             playlist: window.playlist.clone(),
             index: 0,
+            browser: super::browser::VideoBrowser::with_tracking(
+                window.library_dir.as_deref(),
+                &window.config_dir,
+                tracker_credentials,
+            ),
+            browser_open: window.start_in_browser,
+            browser_was_playing: false,
+            from_library: false,
+            last_progress_save: Instant::now(),
+            pending_resume: None,
+            back_button_visible: true,
             subtitles: window.subtitles.clone(),
             settings,
             settings_dirty: false,
@@ -1502,9 +1529,92 @@ impl PlayerApp {
         self.ws_reply_rx = Some(rx);
     }
 
+    /// Open the native local-video library. The library replaces the video
+    /// surface in the same window; selecting a video returns to playback.
+    fn open_video_browser(&mut self) {
+        if self.browser_open {
+            return;
+        }
+        // The browser is a full screen, so pause hidden playback and remember
+        // whether it should resume when the user returns without selecting a
+        // different video.
+        self.save_local_progress(true);
+        self.browser_was_playing = self
+            .mpv
+            .as_ref()
+            .map(|mpv| mpv.playing && !mpv.paused)
+            .unwrap_or(false);
+        if self.browser_was_playing {
+            if let Some(mpv) = &mut self.mpv {
+                mpv.set_paused(true);
+            }
+        }
+        self.browser_open = true;
+    }
+
+    /// Close the library and resume the video that was playing behind it.
+    fn close_video_browser(&mut self) {
+        self.browser_open = false;
+        if self.browser_was_playing {
+            if let Some(mpv) = &mut self.mpv {
+                mpv.set_paused(false);
+            }
+        }
+        self.browser_was_playing = false;
+    }
+
+    /// Load a video chosen in the local library. Sidecar subtitles discovered
+    /// by the browser are attached automatically, and the subtitle list opens
+    /// on the right to provide the familiar Animebook-style reading rail.
+    fn play_browser_video(&mut self, video: super::browser::VideoEntry) {
+        if !video.path.is_file() {
+            tracing::warn!(path = %video.path.display(), "selected library file is unavailable");
+            return;
+        }
+        self.playlist = vec![video.path.to_string_lossy().into_owned()];
+        self.index = 0;
+        self.subtitles = video
+            .subtitles
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.server_driven = false;
+        self.browser_was_playing = false;
+        self.browser_open = false;
+        self.from_library = true;
+        self.sub_list_open = !self.subtitles.is_empty();
+        self.load_current();
+    }
+
+    /// Paint the local-video library and apply the action it requests.
+    fn paint_video_browser(&mut self, ctx: &egui::Context) {
+        match self.browser.show(ctx) {
+            super::browser::BrowserAction::None => {}
+            super::browser::BrowserAction::Close => self.close_video_browser(),
+            super::browser::BrowserAction::Play(video) => self.play_browser_video(video),
+            super::browser::BrowserAction::OpenPath(path) => {
+                if let Err(error) = super::external::open_path(&path) {
+                    tracing::warn!(error = %error, path = %path.display(), "failed to open library path");
+                }
+            }
+            super::browser::BrowserAction::OpenUrl(url) => {
+                if let Err(error) = super::external::open_url(&url) {
+                    tracing::warn!(error = %error, url, "failed to open episode search");
+                }
+            }
+        }
+    }
+
     fn load_current(&mut self) {
+        self.save_local_progress(true);
         let Some(source) = self.playlist.get(self.index).cloned() else {
             return;
+        };
+        let source_path = PathBuf::from(&source);
+        self.pending_resume = if source_path.is_file() {
+            self.browser.resume_position(&source_path)
+        } else {
+            None
         };
         // Torrents and magnets need a streaming helper; resolve on a worker
         // thread so the UI never blocks, then load whatever URL it prints.
@@ -1661,6 +1771,50 @@ impl PlayerApp {
         }
     }
 
+    /// Persist local-video playback progress at a bounded interval.
+    fn save_local_progress(&mut self, force: bool) {
+        if !force && self.last_progress_save.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        if self.current_source.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&self.current_source);
+        if !path.is_file() {
+            return;
+        }
+        let title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled")
+            .to_string();
+        let (position, duration) = self.clock();
+        if duration <= 0.0 || position <= 0.0 {
+            return;
+        }
+        self.browser
+            .update_progress(&path, &title, position, duration);
+        self.last_progress_save = Instant::now();
+    }
+
+    /// Mark current local episode watched after playback reaches EOF.
+    fn mark_current_watched(&mut self) {
+        if self.current_source.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&self.current_source);
+        if !path.is_file() {
+            return;
+        }
+        let title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Untitled")
+            .to_string();
+        let (_, duration) = self.clock();
+        self.browser.mark_watched(&path, &title, duration);
+    }
+
     /// Answer every `get-*` query the control listener forwarded.
     ///
     /// This is the reason the audio/video offset can exist at all: a query
@@ -1706,6 +1860,9 @@ impl PlayerApp {
                 "play" => {
                     if let Some(url) = cmd.url {
                         tracing::info!(url = %url, "window play command");
+                        self.browser_was_playing = false;
+                        self.browser_open = false;
+                        self.from_library = false;
                         self.playlist = vec![url];
                         self.index = 0;
                         // The server drives this window now: media ends go
@@ -1810,6 +1967,12 @@ impl PlayerApp {
             tracing::debug!(?ev, "player event");
             match ev {
                 PlayerEvent::Loaded => {
+                    if let Some(position) = self.pending_resume.take() {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.seek_absolute(position);
+                        }
+                        tracing::info!(position, "resumed local episode");
+                    }
                     let subs = self.subtitles.clone();
                     if !subs.is_empty() {
                         if let Some(mpv) = &mut self.mpv {
@@ -1824,7 +1987,10 @@ impl PlayerApp {
                     self.delay_secondary_ephemeral = None;
                     self.apply_subtitle_state();
                 }
-                PlayerEvent::Eof => self.handle_media_end(),
+                PlayerEvent::Eof => {
+                    self.mark_current_watched();
+                    self.handle_media_end();
+                }
                 PlayerEvent::Stopped => {}
                 PlayerEvent::Failed => {
                     tracing::warn!(
@@ -1919,6 +2085,9 @@ impl PlayerApp {
     }
 
     fn save_settings(&mut self) {
+        let tracker_credentials =
+            super::tracker::TrackerCredentials::from_player_settings(&self.settings);
+        self.browser.set_tracker_credentials(tracker_credentials);
         match self.settings.save(&self.config_dir) {
             Ok(path) => {
                 self.settings_dirty = false;
@@ -1962,6 +2131,13 @@ impl PlayerApp {
                                     ui.label("libmpv failed to initialize");
                                 } else if self.playlist.is_empty() {
                                     ui.label("waiting for a stream — pass --url, a playlist file, or send {\"cmd\":\"play\",\"url\":\"...\"}");
+                                    if ui
+                                        .button("📁 Open video library")
+                                        .on_hover_text("Browse local videos (d)")
+                                        .clicked()
+                                    {
+                                        self.open_video_browser();
+                                    }
                                 } else {
                                     ui.label("stopped");
                                 }
@@ -2006,6 +2182,10 @@ impl PlayerApp {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button("📁 video library").clicked() {
+                        self.open_video_browser();
+                        ui.close_menu();
+                    }
                     if ui.button("📋 queue").clicked() {
                         self.channels_open = !self.channels_open;
                         ui.close_menu();
@@ -2058,6 +2238,27 @@ impl PlayerApp {
                                     .size(12.0)
                                     .color(egui::Color32::WHITE),
                             );
+                        });
+                });
+        }
+
+        // A video chosen in the local library keeps a small back button in
+        // the top-left, matching Animebook's "Back to Videos" affordance.
+        if self.from_library && self.back_button_visible {
+            egui::Area::new(egui::Id::new("back_to_library"))
+                .anchor(egui::Align2::LEFT_TOP, [12.0, 12.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_black_alpha(
+                            (self.settings.overlay_opacity * 255.0) as u8,
+                        ))
+                        .rounding(8.0)
+                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                        .show(ui, |ui| {
+                            if ui.button("← Videos").clicked() {
+                                self.open_video_browser();
+                            }
                         });
                 });
         }
@@ -2297,6 +2498,9 @@ impl PlayerApp {
 
                             // End of the audio group; the panel toggles and
                             // window controls start here.
+                            if ui.button("📁").on_hover_text("Video library (d)").clicked() {
+                                self.open_video_browser();
+                            }
                             if ui.button("📖").on_hover_text("Reading (r)").clicked() {
                                 self.reading_open = !self.reading_open;
                             }
@@ -2792,6 +2996,34 @@ impl PlayerApp {
                     ui.add(egui::Slider::new(&mut s.srs_audio_pad, 0.0..=2.0));
                 });
                 ui.separator();
+                ui.heading("Anime trackers");
+                ui.horizontal(|ui| {
+                    ui.label("AniList token:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.anilist_token)
+                            .password(true)
+                            .desired_width(360.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("MAL client ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.mal_client_id)
+                            .desired_width(360.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("MAL token:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.mal_token)
+                            .password(true)
+                            .desired_width(360.0),
+                    );
+                });
+                ui.weak(
+                    "Environment overrides: LIVELINK_ANILIST_TOKEN, LIVELINK_MAL_CLIENT_ID, LIVELINK_MAL_TOKEN",
+                );
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
                         self.apply_viewport_settings(ctx);
@@ -2812,7 +3044,7 @@ impl PlayerApp {
                     PlayerUiSettings::path(&self.config_dir).display()
                 ));
                 ui.separator();
-                ui.label("shortcuts: space pause · ←/→ seek ±10s · ↑/↓ volume · m mute · f fullscreen · , . frame step · v primary lane · j next track · ctrl+m sub mode · ctrl+s stack lane · ctrl+[ ] sub delay (shift = stack) · [ ] sub size · l sub list");
+                ui.label("shortcuts: space pause · ←/→ seek ±10s · ↑/↓ volume · m mute · f fullscreen · , . frame step · v primary lane · j next track · ctrl+m sub mode · ctrl+s stack lane · ctrl+[ ] sub delay (shift = stack) · [ ] sub size · l sub list · d video library · o episode search · y videos button");
             });
         if let Some(id) = sub_pick {
             if let Some(mpv) = &mut self.mpv {
@@ -2870,11 +3102,15 @@ impl eframe::App for PlayerApp {
             sec_toggle,
             ctrl,
             shift,
+            alt,
+            episode_opener,
+            back_toggle,
             ch_next,
             ch_prev,
             ch_panel,
             srs_mine,
             reading_toggle,
+            browser_toggle,
             f1,
             mine_word,
             popup_toggle,
@@ -2897,11 +3133,15 @@ impl eframe::App for PlayerApp {
                 i.key_pressed(egui::Key::S),
                 i.modifiers.ctrl,
                 i.modifiers.shift,
+                i.modifiers.alt,
+                i.key_pressed(egui::Key::O) && !typing,
+                i.key_pressed(egui::Key::Y) && !typing,
                 i.key_pressed(egui::Key::N),
                 i.key_pressed(egui::Key::B),
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::D) && !typing,
                 i.key_pressed(egui::Key::F1),
                 i.key_pressed(egui::Key::K) && !typing,
                 i.key_pressed(egui::Key::P) && !typing,
@@ -2926,6 +3166,9 @@ impl eframe::App for PlayerApp {
         let ch_panel = ch_panel && !typing;
         let srs_mine = srs_mine && !typing;
         let reading_toggle = reading_toggle && !typing;
+        let browser_toggle = browser_toggle && !typing;
+        let episode_opener = episode_opener && !typing && !ctrl;
+        let back_toggle = back_toggle && !typing && !ctrl;
         let mine_word = mine_word && !typing;
         let popup_toggle = popup_toggle && !typing;
         // "Mine the hovered word": memento's core loop, guarded by the panel
@@ -3041,6 +3284,60 @@ impl eframe::App for PlayerApp {
             // r: reading panel with furigana/pinyin.
             self.reading_open = !self.reading_open;
         }
+        if episode_opener {
+            // O opens inferred Desuarchive search. Alt+O edits title and
+            // episode. Shift+O edits title while preserving inferred episode.
+            let selected = self.browser.selected_path().map(|path| path.to_path_buf());
+            let current = PathBuf::from(&self.current_source);
+            let path = selected
+                .filter(|path| path.is_file())
+                .or_else(|| current.is_file().then_some(current));
+            if alt || shift {
+                if let Some(path) = path {
+                    let mode = if alt {
+                        super::browser::EpisodeDialogMode::Both
+                    } else {
+                        super::browser::EpisodeDialogMode::TitleOnly
+                    };
+                    self.browser.open_episode_dialog(&path, mode);
+                } else {
+                    self.browser.open_empty_episode_dialog();
+                }
+                self.open_video_browser();
+            } else if let Some((series, episode)) = path
+                .as_deref()
+                .and_then(|path| self.browser.inferred_episode(path))
+            {
+                if series.trim().is_empty() {
+                    self.browser.open_empty_episode_dialog();
+                    self.open_video_browser();
+                } else {
+                    let url = super::external::discussion_url(
+                        super::external::DiscussionService::Desuarchive,
+                        &series,
+                        episode,
+                    );
+                    if let Err(error) = super::external::open_url(&url) {
+                        tracing::warn!(error = %error, "failed to open inferred episode search");
+                    }
+                }
+            } else {
+                self.browser.open_empty_episode_dialog();
+                self.open_video_browser();
+            }
+        }
+        if back_toggle {
+            // y: Animebook-style visibility toggle for Videos back button.
+            self.back_button_visible = !self.back_button_visible;
+        }
+        if browser_toggle {
+            // d: native local-video library.
+            if self.browser_open {
+                self.close_video_browser();
+            } else {
+                self.open_video_browser();
+            }
+        }
 
         self.drain_srs();
         self.drain_channels();
@@ -3048,24 +3345,31 @@ impl eframe::App for PlayerApp {
         self.handle_events();
         self.check_video_decode();
         self.render_mpv(frame);
-        // Panels first, then the central video area (egui gives panels the
-        // space they claim; the video takes what remains).
-        if self.channels_open {
-            self.paint_channels(ctx);
+        self.save_local_progress(false);
+        if self.browser_open {
+            // The library is a full screen of its own: existing side panels
+            // stay mounted but are hidden until the user returns to playback.
+            self.paint_video_browser(ctx);
+        } else {
+            // Panels first, then the central video area (egui gives panels the
+            // space they claim; the video takes what remains).
+            if self.channels_open {
+                self.paint_channels(ctx);
+            }
+            if self.ws_open {
+                self.paint_whisper_subs(ctx);
+            }
+            if self.sub_list_open {
+                self.paint_subtitle_list(ctx);
+            }
+            if self.reading_open {
+                self.paint_reading(ctx);
+                self.paint_word_popup(ctx);
+            }
+            self.paint_video(ctx);
+            self.paint_overlays(ctx);
+            self.paint_video_context_menu(ctx);
         }
-        if self.ws_open {
-            self.paint_whisper_subs(ctx);
-        }
-        if self.sub_list_open {
-            self.paint_subtitle_list(ctx);
-        }
-        if self.reading_open {
-            self.paint_reading(ctx);
-            self.paint_word_popup(ctx);
-        }
-        self.paint_video(ctx);
-        self.paint_overlays(ctx);
-        self.paint_video_context_menu(ctx);
 
         let playing = self.mpv.as_ref().map(|m| m.playing).unwrap_or(false);
         if playing {

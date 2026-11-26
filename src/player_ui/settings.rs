@@ -116,6 +116,15 @@ pub struct PlayerUiSettings {
     /// disables torrent/magnet playback.
     #[serde(default)]
     pub torrent_helper: String,
+    /// AniList access token used for anime-list synchronization.
+    #[serde(default)]
+    pub anilist_token: String,
+    /// MyAnimeList API client ID used for title search and list reads.
+    #[serde(default)]
+    pub mal_client_id: String,
+    /// MyAnimeList OAuth bearer token used for list writes.
+    #[serde(default)]
+    pub mal_token: String,
 }
 
 impl Default for PlayerUiSettings {
@@ -163,6 +172,9 @@ impl Default for PlayerUiSettings {
             whisper_subs_url: String::new(),
             whisper_subs_key: String::new(),
             torrent_helper: String::new(),
+            anilist_token: String::new(),
+            mal_client_id: String::new(),
+            mal_token: String::new(),
         }
     }
 }
