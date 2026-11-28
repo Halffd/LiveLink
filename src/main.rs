@@ -163,21 +163,6 @@ log_level: log_level.unwrap_or_else(|| "info".to_string()),
     // or silently idle when the transcription API is not running.
     let (transcribe_tx, transcribe_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
-    {
-        let transcript_worker = livelink::services::transcript::TranscriptWorker::new(
-            config.transcript.clone(),
-            std::path::Path::new(&config_dir),
-        );
-        if transcript_worker.config.enabled {
-            let worker = transcript_worker.clone();
-            let orchestrator_for_transcription = orchestrator.clone();
-            tokio::spawn(async move {
-                worker
-                    .run(&orchestrator_for_transcription, transcribe_rx)
-                    .await;
-            });
-        }
-    }
 
     // Forward stream changes to standalone player windows listening on the
     // control port convention (DEFAULT_BASE_PORT + screen). Best-effort: no
@@ -350,6 +335,25 @@ log_level: log_level.unwrap_or_else(|| "info".to_string()),
     }
     
     info!("Auto-start loop completed");
+
+    // Transcription starts after population so `transcribe_previous_streams`
+    // sees the queues it is supposed to transcribe.
+    {
+        let transcript_worker = livelink::services::transcript::TranscriptWorker::new(
+            config.transcript.clone(),
+            std::path::Path::new(&config_dir),
+        );
+        if transcript_worker.config.enabled {
+            let worker = transcript_worker.clone();
+            let pool = livelink::services::whisper_pool::WhisperWorkerPool::spawn(worker.clone());
+            let orchestrator_for_transcription = orchestrator.clone();
+            tokio::spawn(async move {
+                worker
+                    .run_with_pool(&orchestrator_for_transcription, transcribe_rx, pool)
+                    .await;
+            });
+        }
+    }
 
     // Execute CLI command (Start with explicit args, Stop, etc.)
     if let Some(cli) = cli {

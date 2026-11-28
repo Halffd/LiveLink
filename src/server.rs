@@ -7,6 +7,7 @@ use crate::core::orchestrator::Orchestrator;
 use crate::core::state::OrchestratorConfig;
 use crate::services::network::{NetworkEvent, NetworkMonitor};
 use crate::services::transcript::TranscriptWorker;
+use crate::services::whisper_pool::WhisperWorkerPool;
 use std::sync::Arc;
 use tracing::{debug, error, info};
 use tokio::sync::mpsc;
@@ -77,19 +78,6 @@ pub async fn build_orchestrator(
 
   let (transcribe_tx, transcribe_rx) =
     tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
-  {
-    let transcript_worker = TranscriptWorker::new(
-      config.transcript.clone(),
-      std::path::Path::new(&config_dir),
-    );
-    if transcript_worker.config.enabled {
-      let worker = transcript_worker.clone();
-      let orchestrator_for_transcription = orchestrator.clone();
-      tokio::spawn(async move {
-        worker.run(&orchestrator_for_transcription, transcribe_rx).await;
-      });
-    }
-  }
 
   tokio::spawn(async move {
     network_monitor.start().await;
@@ -101,6 +89,25 @@ pub async fn build_orchestrator(
   // own docstring but never called it (the helper had no callers).
   let screen_configs = orchestrator.config.screens.clone();
   populate_and_autostart(&orchestrator, &screen_configs).await?;
+
+  // Transcription starts after population so `transcribe_previous_streams`
+  // sees the queues it is supposed to transcribe.
+  {
+    let transcript_worker = TranscriptWorker::new(
+      config.transcript.clone(),
+      std::path::Path::new(&config_dir),
+    );
+    if transcript_worker.config.enabled {
+      let worker = transcript_worker.clone();
+      let pool = WhisperWorkerPool::spawn(worker.clone());
+      let orchestrator_for_transcription = orchestrator.clone();
+      tokio::spawn(async move {
+        worker
+          .run_with_pool(&orchestrator_for_transcription, transcribe_rx, pool)
+          .await;
+      });
+    }
+  }
 
   Ok((orchestrator, transcribe_tx))
 }

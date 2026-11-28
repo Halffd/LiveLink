@@ -367,7 +367,25 @@ transcript made by one is reused by the other.
   "model_dir": "models",
   "whisper_gpu": true,
   "downloader": "yt-dlp",
-  "timeout_seconds": 600
+  "timeout_seconds": 600,
+  "whisper_jobs": 2,
+  "whisper_workers": [
+    {
+      "id": "w1",
+      "backend": "remote",
+      "url": "http://127.0.0.1:8000",
+      "model": "small",
+      "engine": "whisperx"
+    },
+    {
+      "id": "w2",
+      "backend": "native",
+      "model": "ggml-base.bin",
+      "capture": "download"
+    }
+  ],
+  "transcribe_previous_streams": false,
+  "transcribe_previous_limit": 0
 }
 ```
 
@@ -391,6 +409,51 @@ transcript made by one is reused by the other.
 | `whisper_gpu` | `true` | Use the GPU for inference when the backend supports it. |
 | `downloader` | `"yt-dlp"` | Resolver used by the `"download"` capture (`"yt-dlp"`, `"streamlink"`, or any fetch command). |
 | `timeout_seconds` | `600` | Wall-clock cap on one capture/inference pass. |
+| `whisper_jobs` | `0` | Number of persistent whisper workers. `0` keeps the existing one-job-per-stream path; `2` launches a round-robin pool. `WHISPER_JOBS` overrides this. |
+| `whisper_workers` | `[]` | Explicit worker profiles. Each entry has `id`, `backend` (`remote` or `native`), `url`, `model`, `engine`, `capture`, `whisper_model`, and `model_dir`. Entries are cycled round-robin across `whisper_jobs`. |
+| `transcribe_previous_streams` | `false` | At server startup, enqueue transcription jobs for streams already present in every screen queue. Dispatched through the worker pool, so set `whisper_jobs` above zero. |
+| `transcribe_previous_limit` | `0` | Maximum previous-stream jobs to enqueue. `0` means no limit. |
+
+### Whisper worker pool
+
+`whisper_jobs` starts persistent workers, not one thread per submitted
+stream. Remote workers submit to their configured `.whisper-subs` URL and
+then follow that task; native workers process whisper.cpp jobs sequentially,
+so local CPU use is bounded by the configured worker count.
+
+```json
+{
+  "whisper_jobs": 2,
+  "whisper_workers": [
+    {
+      "id": "small-server",
+      "backend": "remote",
+      "url": "http://127.0.0.1:8000",
+      "model": "small",
+      "engine": "whisperx"
+    },
+    {
+      "id": "native-base",
+      "backend": "native",
+      "whisper_model": "ggml-base.bin",
+      "capture": "download"
+    }
+  ]
+}
+```
+
+Environment overrides mirror the same pattern:
+
+| Variable | Description |
+|----------|-------------|
+| `WHISPER_JOBS` | Number of pool workers |
+| `WHISPER_WORKER_1`, `WHISPER_WORKER_2` | Worker URLs |
+| `WHISPER_MODEL_1`, `WHISPER_MODEL_2` | Worker model names |
+| `WHISPER_BACKEND_1`, `WHISPER_BACKEND_2` | `remote` or `native` |
+| `WHISPER_ENGINE_1`, `WHISPER_ENGINE_2` | Engine prefix (`whisperx` or empty) |
+| `WHISPER_CAPTURE_1`, `WHISPER_CAPTURE_2` | Native capture mode |
+| `WHISPER_NATIVE_MODEL_1`, `WHISPER_NATIVE_MODEL_2` | Native `ggml-*.bin` model files |
+| `WHISPER_NATIVE_MODEL_DIR_1`, `WHISPER_NATIVE_MODEL_DIR_2` | Native model directories |
 
 ### The three capture modes (`backend: "native"`)
 

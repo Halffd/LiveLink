@@ -22,6 +22,7 @@ use crate::core::orchestrator::{Orchestrator, StreamChangeEvent, StreamChangeKin
 use crate::player_ui::control;
 use crate::services::whisper_api;
 use crate::services::whisper_native::capture;
+use crate::services::whisper_pool::WhisperWorkerPool;
 
 /// Poll interval for task status and growing subtitles.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -29,11 +30,22 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// (screen, url) -> follower handle + API task id, for cancellation.
 type Followers = Arc<DashMap<(u32, String), (JoinHandle<()>, String)>>;
 
+/// One transcription request handed to a worker pool. `id` is assigned by
+/// the pool so queued, running, and finished states cannot collide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhisperJob {
+    pub id: u64,
+    pub screen: u32,
+    pub url: String,
+    pub position_ms: Option<u64>,
+}
+
 pub struct TranscriptWorker {
     pub config: TranscriptConfig,
     client: reqwest::Client,
     api_key: Option<String>,
     transcripts_dir: PathBuf,
+    config_dir: PathBuf,
     followers: Followers,
 }
 
@@ -51,6 +63,13 @@ pub fn api_key_from_file(content: &str) -> Option<String> {
 
 impl TranscriptWorker {
     pub fn new(config: TranscriptConfig, config_dir: &std::path::Path) -> Arc<Self> {
+        Self::with_config(config, config_dir)
+    }
+
+    /// Build a worker from an explicit config. The pool uses this to give
+    /// every persistent job its own endpoint/model/engine/capture profile
+    /// while sharing the same cache and control-port logic.
+    pub fn with_config(config: TranscriptConfig, config_dir: &std::path::Path) -> Arc<Self> {
         let api_key = config.api_key.clone().or_else(|| {
             std::fs::read_to_string(&config.api_key_file)
                 .ok()
@@ -67,9 +86,58 @@ impl TranscriptWorker {
             config,
             client: reqwest::Client::new(),
             api_key,
-            transcripts_dir,
+            transcripts_dir: transcripts_dir.clone(),
+            config_dir: config_dir.to_path_buf(),
             followers: Arc::new(DashMap::new()),
         })
+    }
+
+    /// This worker's transcript configuration.
+    pub fn config(&self) -> &TranscriptConfig {
+        &self.config
+    }
+
+    /// The config directory the cache and audio artifacts are relative to.
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
+    /// True while a follower for this (screen, url) job is still polling.
+    pub async fn has_follower(&self, screen: u32, url: &str) -> bool {
+        self.followers.contains_key(&(screen, url.to_string()))
+    }
+
+    /// Run one native transcription job on a blocking thread, so a pool
+    /// worker can process jobs sequentially instead of spawning unbounded
+    /// threads.
+    pub async fn run_native_job(self: Arc<Self>, job: WhisperJob) {
+        let worker = Arc::clone(&self);
+        let handle = tokio::task::spawn_blocking(move || {
+            worker.transcribe_native(job.screen, &job.url, job.position_ms)
+        });
+        match handle.await {
+            Ok(()) => {}
+            Err(e) => tracing::warn!(error = %e, "native whisper worker task failed"),
+        }
+    }
+
+    /// The cache path for a source URL, public so the pool can skip jobs
+    /// that already have captions.
+    pub fn cached_srt(&self, url: &str) -> Option<PathBuf> {
+        let path = self.srt_path(url);
+        path.is_file().then_some(path)
+    }
+
+    /// True when a source has audio this project can hand to a worker.
+    pub fn transcribable_url(url: &str) -> bool {
+        url.starts_with("http://")
+            || url.starts_with("https://")
+            || std::path::Path::new(url).is_file()
+    }
+
+    /// Attach a cached transcript to a screen without submitting a job.
+    pub async fn attach_cached(&self, screen: u32, path: &std::path::Path) {
+        self.attach(screen, path).await;
     }
 
     /// Stable cache path for a source URL.
@@ -93,9 +161,7 @@ impl TranscriptWorker {
     /// remote HTTP(S) URL. Anything else (magnet/rtmp/paths that do not
     /// resolve) has no audio the server can read.
     fn transcribable(url: &str) -> bool {
-        url.starts_with("http://")
-            || url.starts_with("https://")
-            || std::path::Path::new(url).is_file()
+        Self::transcribable_url(url)
     }
 
     /// Send a sub-add command for the cached srt to the screen's player window.
@@ -119,18 +185,23 @@ impl TranscriptWorker {
     /// joined mid-way gets subtitles early by exactly that offset. `None`
     /// means "unknown", and the transcript is generated file-relative — the
     /// pre-existing behaviour, and the honest fallback.
-    pub async fn handle(self: &Arc<Self>, screen: u32, url: &str, position_ms: Option<u64>) {
+    pub async fn handle(
+        self: &Arc<Self>,
+        screen: u32,
+        url: &str,
+        position_ms: Option<u64>,
+    ) -> bool {
         if !self.config.enabled || !Self::transcribable(url) {
-            return;
+            return false;
         }
         let cache = self.srt_path(url);
         if cache.is_file() {
             info!(screen, "attaching cached transcript");
             self.attach(screen, &cache).await;
-            return;
+            return false;
         }
         if self.followers.contains_key(&(screen, url.to_string())) {
-            return;
+            return false;
         }
 
 // Native path: no server, capture + whisper.cpp in this process. Same
@@ -138,7 +209,7 @@ impl TranscriptWorker {
         // made either way is reused by the other.
         if self.config.native() {
             self.follow_native(screen, url.to_string(), position_ms);
-            return;
+            return false;
         }
 
 let response = self
@@ -172,16 +243,16 @@ let response = self
                 Ok(task) => task.task_id,
                 Err(e) => {
                     warn!(url, error = %e, "transcription response unreadable");
-                    return;
+                    return false;
                 }
             },
             Ok(resp) => {
                 debug!(url, status = %resp.status(), "transcription request rejected");
-                return;
+                return false;
             }
             Err(e) => {
                 debug!(url, error = %e, "transcription api unreachable");
-                return;
+                return false;
             }
         };
 
@@ -189,6 +260,7 @@ let response = self
         let follower = self.spawn_follower(screen, url.to_string(), task_id.clone());
         self.followers
             .insert((screen, url.to_string()), (follower, task_id));
+        true
     }
 
     /// Stop following a stream's transcription (stream stopped or moved away).
@@ -576,8 +648,34 @@ let response = self
     pub async fn run(
         self: Arc<Self>,
         orchestrator: &Orchestrator,
-        mut triggers: mpsc::UnboundedReceiver<(u32, String)>,
+        triggers: mpsc::UnboundedReceiver<(u32, String)>,
     ) {
+        self.run_with_pool(orchestrator, triggers, None).await;
+    }
+
+    /// The same worker loop, driven by a persistent worker pool when one is
+    /// configured. `pool` is `None` only when `whisper_jobs` is zero, which
+    /// keeps the one-job-per-stream path.
+    pub async fn run_with_pool(
+        self: Arc<Self>,
+        orchestrator: &Orchestrator,
+        mut triggers: mpsc::UnboundedReceiver<(u32, String)>,
+        pool: Option<Arc<WhisperWorkerPool>>,
+    ) {
+        // Previous streams are the "transcribe what I already queued" option:
+        // every enabled screen contributes its current queue, duplicates are
+        // dropped by URL, and work is dispatched through the same pool.
+        if let Some(pool) = &pool {
+            if self.config.transcribe_previous_streams {
+                let jobs = pool.previous_stream_jobs(orchestrator, &self.config).await;
+                let count = jobs.len();
+                for job in jobs {
+                    pool.enqueue(job).await;
+                }
+                info!(count, "launched previous-stream transcription jobs");
+            }
+        }
+
         let mut changes = orchestrator.subscribe_stream_changes();
         loop {
             tokio::select! {
@@ -592,9 +690,25 @@ let response = self
                                 .media_position_ms(screen)
                                 .await
                                 .map(|ms| ms as u64);
-                            self.handle(screen, &url, position).await;
+                            match &pool {
+                                Some(pool) => {
+                                    pool.enqueue(WhisperJob {
+                                        id: 0,
+                                        screen,
+                                        url,
+                                        position_ms: position,
+                                    })
+                                    .await;
+                                }
+                                None => {
+                                    let _ = self.handle(screen, &url, position).await;
+                                }
+                            }
                         }
-                        StreamChangeKind::Stopped => self.cancel(screen, &url).await,
+                        StreamChangeKind::Stopped => match &pool {
+                            Some(pool) => pool.cancel(screen, &url).await,
+                            None => self.cancel(screen, &url).await,
+                        },
                     },
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(skipped = n, "transcription worker lagged");
@@ -604,7 +718,20 @@ let response = self
                 Some((screen, url)) = triggers.recv() => {
                     // A manual trigger has no "stream just started" moment to
                     // read a position from, so it is generated file-relative.
-                    self.handle(screen, &url, None).await;
+                    match &pool {
+                        Some(pool) => {
+                            pool.enqueue(WhisperJob {
+                                id: 0,
+                                screen,
+                                url,
+                                position_ms: None,
+                            })
+                            .await;
+                        }
+                        None => {
+                            let _ = self.handle(screen, &url, None).await;
+                        }
+                    }
                 }
                 else => break,
             }

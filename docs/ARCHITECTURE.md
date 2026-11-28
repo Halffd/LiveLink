@@ -53,6 +53,7 @@ Adapters that answer "what streams exist?" and "what URL plays this?":
 | `player.rs`, `mpv.rs` | subprocess players (see `PLAYER_BACKENDS.md`) |
 | `libmpv.rs` | embedded player (see `PLAYER_BACKENDS.md`) |
 | `whisper_api.rs` | shared `.whisper-subs` HTTP surface (see language path) |
+| `whisper_pool.rs` | persistent whisper worker fan-out: remote/native profiles, round-robin jobs, previous-stream enqueue |
 
 ### Orchestrator — `src/core/orchestrator/`
 

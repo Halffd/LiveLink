@@ -29,6 +29,81 @@ pub struct Config {
     pub transcript: TranscriptConfig,
 }
 
+/// One whisper worker in a server-side worker pool.
+///
+/// A worker is either a remote `.whisper-subs` endpoint or a local
+/// whisper.cpp profile. `backend` selects the engine; the remaining fields
+/// override the matching base `TranscriptConfig` fields.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct WhisperWorker {
+    /// Stable id shown in logs (`whisper-worker-0`, or a configured name).
+    pub id: String,
+    /// `remote` submits to `url`; `native` runs whisper.cpp in-process.
+    pub backend: String,
+    /// `.whisper-subs` base URL (remote workers).
+    pub url: String,
+    /// Model name used for this worker.
+    pub model: String,
+    /// Engine prefix used for this worker (`whisperx` or empty). `null` inherits
+    /// the base config; `""` is a real override that selects faster-whisper.
+    pub engine: Option<String>,
+    /// Native capture mode (`record`, `pa`, `download`).
+    pub capture: String,
+    /// Native model file (`ggml-*.bin`).
+    pub whisper_model: String,
+    /// Directory holding native model files.
+    pub model_dir: String,
+}
+
+impl WhisperWorker {
+    /// True when this worker runs whisper.cpp locally.
+    pub fn is_native(&self) -> bool {
+        matches!(self.backend.as_str(), "native" | "local" | "whisper")
+    }
+
+    /// This worker's configuration, derived from the base transcript config.
+    pub fn config_for(&self, base: &TranscriptConfig) -> TranscriptConfig {
+        let mut config = base.clone();
+        config.backend = if self.is_native() { "native" } else { "server" }.to_string();
+        if !self.url.trim().is_empty() {
+            config.api_url = self.url.clone();
+        }
+        if !self.model.trim().is_empty() {
+            config.model = self.model.clone();
+            config.whisper_model = self.model.clone();
+        }
+        if let Some(engine) = &self.engine {
+            config.engine = engine.clone();
+        }
+        if !self.capture.trim().is_empty() {
+            config.capture = self.capture.clone();
+        }
+        if !self.whisper_model.trim().is_empty() {
+            config.whisper_model = self.whisper_model.clone();
+        }
+        if !self.model_dir.trim().is_empty() {
+            config.model_dir = self.model_dir.clone();
+        }
+        config
+    }
+}
+
+impl Default for WhisperWorker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            backend: "remote".to_string(),
+            url: String::new(),
+            model: String::new(),
+            engine: None,
+            capture: String::new(),
+            whisper_model: String::new(),
+            model_dir: String::new(),
+        }
+    }
+}
+
 /// Automatic subtitle generation through the .whisper-subs transcription API.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -108,6 +183,16 @@ pub struct TranscriptConfig {
     /// Seconds a transcription may run before it is abandoned.
     #[serde(default = "default_transcript_timeout")]
     pub timeout_seconds: u64,
+    /// Number of persistent whisper workers to launch. Zero keeps the old
+    /// one-job-per-stream path; one or more starts a round-robin pool.
+    pub whisper_jobs: u32,
+    /// Explicit worker profiles. When omitted, the pool derives workers from
+    /// `api_url`/`model` (remote) or `whisper_model` (native).
+    pub whisper_workers: Vec<WhisperWorker>,
+    /// Transcribe streams already present in every screen queue at startup.
+    pub transcribe_previous_streams: bool,
+    /// Maximum previous-stream jobs to enqueue at startup (0 = no limit).
+    pub transcribe_previous_limit: u32,
 }
 
 impl Default for TranscriptConfig {
@@ -132,6 +217,10 @@ impl Default for TranscriptConfig {
             chunk_seconds: default_chunk_seconds(),
             downloader: default_downloader(),
             timeout_seconds: default_transcript_timeout(),
+            whisper_jobs: 0,
+            whisper_workers: Vec::new(),
+            transcribe_previous_streams: false,
+            transcribe_previous_limit: 0,
         }
     }
 }
@@ -302,7 +391,6 @@ pub struct PlayerConfig {
     #[serde(alias = "daemon", default = "default_daemon")]
     pub daemon: bool,
     #[serde(alias = "forcePlayer", default)]
-
     pub force_player: bool,
     #[serde(default)]
     pub mpv: MpvConfig,
@@ -347,7 +435,6 @@ impl Default for PlayerConfig {
     }
 }
 
-
 fn default_player_type() -> String {
     "mpv".to_string()
 }
@@ -377,7 +464,6 @@ fn default_daemon() -> bool {
     true
 }
 
-
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct LoggingConfig {
     #[serde(default = "default_true")]
@@ -399,10 +485,6 @@ fn default_max_size_mb() -> u32 {
 fn default_max_files() -> u32 {
     5
 }
-
-
-
-
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MpvConfig {
@@ -948,7 +1030,12 @@ impl ConfigLoader {
                 let screen_sets_auto = value
                     .get("screens")
                     .and_then(|s| s.as_array())
-                    .map(|screens| screens.iter().map(|s| s.get("autoStart").is_some()).collect::<Vec<_>>())
+                    .map(|screens| {
+                        screens
+                            .iter()
+                            .map(|s| s.get("autoStart").is_some())
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 for (screen, set) in player.screens.iter_mut().zip(screen_sets_auto) {
                     if !set {

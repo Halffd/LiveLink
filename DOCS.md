@@ -45,6 +45,10 @@ runs and why the distinction matters (pause/volume/seek behave differently).
   submit, poll, stream the growing `.srt` into the cache, and attach it to the
   screen's player window over its control port. mpv reloads changed subtitle
   files, so captions update live.
+- **Whisper worker pool** (`src/services/whisper_pool.rs`) - optional
+  persistent remote/native worker profiles (`whisper_jobs`, `whisper_workers`,
+  `WHISPER_JOBS`). Work is dispatched round-robin and previous streams in every
+  screen queue can be transcribed at startup.
 - **Learning features** (`src/player_ui/`) - `whisper_subs.rs` (panel +
   monitor thread), `reading.rs` (furigana/pinyin), `srs.rs` (SRS notes),
   `subtitle.rs` (overlay, modes, delays).
