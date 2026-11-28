@@ -2,7 +2,7 @@
 //! demand, settings persisted to player-ui.json.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,7 @@ enum MediaMenuKind {
     Properties,
     Profiles,
     AudioDevices,
+    RemoveSubtitleTracks,
 }
 
 impl MediaMenuKind {
@@ -159,6 +160,7 @@ impl MediaMenuKind {
             Self::Properties => "Properties",
             Self::Profiles => "Profiles",
             Self::AudioDevices => "Audio devices",
+            Self::RemoveSubtitleTracks => "Remove subtitle tracks",
         }
     }
 }
@@ -184,6 +186,32 @@ fn end_action(server_driven: bool, has_server: bool) -> EndAction {
 /// transition stop; a stop while playing is always a real stop.
 fn apply_stop(server_driven: bool, playing: bool) -> bool {
     !server_driven || playing
+}
+
+/// One removed subtitle cue, restored by Animebook-style `u`/`U` undo.
+#[derive(Debug, Clone, PartialEq)]
+struct DeletedCue {
+    /// Subtitle track id whose parsed cache was edited.
+    sid: i64,
+    /// Index the cue occupied before deletion.
+    index: usize,
+    /// Removed cue text/timing.
+    cue: SubtitleInfo,
+}
+
+/// Serialize parsed cues as SRT.
+fn cues_to_srt(cues: &[SubtitleInfo]) -> String {
+    let mut srt = String::new();
+    for (index, cue) in cues.iter().enumerate() {
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            index + 1,
+            srt_timestamp(cue.start),
+            srt_timestamp(cue.end),
+            cue.text.trim()
+        ));
+    }
+    srt
 }
 
 /// `mm:ss` / `h:mm:ss` for menus.
@@ -271,6 +299,8 @@ pub struct PlayerApp {
     paused_for_subtitle: bool,
     /// Skip the next auto-pause at end of subtitle line.
     skip_auto_pause: bool,
+    /// Undo stack of cues deleted from the current subtitle track.
+    deleted_cues: Vec<DeletedCue>,
     /// Index of the primary subtitle line active at the last frame.
     last_sub_index: Option<usize>,
     /// Ephemeral secondary-lane toggle flag (ToggleSecondary mode).
@@ -502,6 +532,7 @@ impl PlayerApp {
             tracked_secondary_sid: -1,
             paused_for_subtitle: false,
             skip_auto_pause: false,
+            deleted_cues: Vec::new(),
             last_sub_index: None,
             secondary_on: false,
             delay_primary_ephemeral: None,
@@ -744,8 +775,8 @@ impl PlayerApp {
 
     /// The primary subtitle line at the current playback position, from the
     /// parsed external track. None without a parsed track.
-    fn current_line(&self) -> Option<SubtitleInfo> {
-        let t = self.mpv.as_ref().map(|m| m.time_pos()).unwrap_or(0.0);
+    fn current_line(&mut self) -> Option<SubtitleInfo> {
+        let t = self.mpv.as_mut().map(|m| m.live_time_pos()).unwrap_or(0.0);
         let list = self.subs_parsed.get(&self.tracked_primary_sid)?;
         let idx = list.partition_point(|s| s.start <= t).checked_sub(1)?;
         let line = list.get(idx)?;
@@ -772,10 +803,11 @@ impl PlayerApp {
             // Seed the index on the first line so the end check works.
             self.last_sub_index = Some(usize::MAX);
         }
-        let idx_changed = self.last_sub_index != self.current_line_index();
+        let current_index = self.current_line_index();
+        let idx_changed = self.last_sub_index != current_index;
         if idx_changed {
             // New subtitle: allow pausing at its end again.
-            self.last_sub_index = self.current_line_index();
+            self.last_sub_index = current_index;
             self.paused_for_subtitle = false;
             self.skip_auto_pause = false;
             return;
@@ -790,8 +822,8 @@ impl PlayerApp {
     }
 
     /// Index of the current primary subtitle line (None when between lines).
-    fn current_line_index(&self) -> Option<usize> {
-        let t = self.mpv.as_ref().map(|m| m.time_pos()).unwrap_or(0.0);
+    fn current_line_index(&mut self) -> Option<usize> {
+        let t = self.mpv.as_mut().map(|m| m.live_time_pos()).unwrap_or(0.0);
         let list = self.subs_parsed.get(&self.tracked_primary_sid)?;
         let idx = list.partition_point(|s| s.start <= t).checked_sub(1)?;
         (t < list[idx].end).then_some(idx)
@@ -2529,6 +2561,9 @@ impl PlayerApp {
                     mpv.set_paused(false);
                 }
             }
+            DeleteCurrentCue => self.delete_current_cue(),
+            UndoDeleteCue => self.undo_delete_cue(),
+            RemoveSubtitleTracks => self.media_menu = Some(MediaMenuKind::RemoveSubtitleTracks),
             CycleAudioTrack => {
                 if let Some(mpv) = &mut self.mpv {
                     mpv.command_line("cycle audio");
@@ -2658,18 +2693,8 @@ impl PlayerApp {
             ));
             return;
         }
-        let mut srt = String::new();
-        for (index, line) in lines.iter().enumerate() {
-            srt.push_str(&format!(
-                "{}\n{} --> {}\n{}\n\n",
-                index + 1,
-                srt_timestamp(line.start),
-                srt_timestamp(line.end),
-                line.text.trim()
-            ));
-        }
         let path = self.config_dir.join("current-subtitles.srt");
-        match std::fs::write(&path, srt) {
+        match self.write_srt(&path, &lines) {
             Ok(()) => {
                 self.srs_status = Some((
                     format!("subtitles exported to {}", path.display()),
@@ -2680,6 +2705,111 @@ impl PlayerApp {
                 self.srs_status = Some((format!("subtitle export failed: {error}"), Instant::now()))
             }
         }
+    }
+
+    fn write_srt(&self, path: &Path, cues: &[SubtitleInfo]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        }
+        std::fs::write(path, cues_to_srt(cues))
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    }
+
+    /// Remove the currently visible parsed cue, rewrite the subtitle file, and
+    /// re-add it to mpv. Cue editing is real: the loaded track becomes the
+    /// rewritten SRT, not a UI-only filter.
+    fn delete_current_cue(&mut self) {
+        let sid = self.tracked_primary_sid;
+        let Some(index) = self.current_line_index() else {
+            self.srs_status = Some((
+                "no active subtitle cue to delete".to_string(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let Some(lines) = self.subs_parsed.get(&sid).cloned() else {
+            self.srs_status = Some(("no parsed subtitle cue track".to_string(), Instant::now()));
+            return;
+        };
+        if index >= lines.len() {
+            return;
+        }
+        let cue = lines[index].clone();
+        let mut remaining = lines;
+        remaining.remove(index);
+        self.subs_parsed.insert(sid, remaining.clone());
+        let path = self.edited_cue_path(sid);
+        if let Err(error) = self.write_srt(&path, &remaining) {
+            self.srs_status = Some((format!("cue delete failed: {error}"), Instant::now()));
+            return;
+        }
+        if let Err(error) = self.replace_subtitle_file(&path) {
+            self.srs_status = Some((format!("cue delete failed: {error}"), Instant::now()));
+            return;
+        }
+        self.deleted_cues.push(DeletedCue { sid, index, cue });
+        self.srs_status = Some(("deleted current cue".to_string(), Instant::now()));
+    }
+
+    /// Undo the most recent cue deletion and reload the restored cue file.
+    fn undo_delete_cue(&mut self) {
+        let Some(deleted) = self.deleted_cues.pop() else {
+            self.srs_status = Some(("no cue deletion to undo".to_string(), Instant::now()));
+            return;
+        };
+        let Some(lines) = self.subs_parsed.get_mut(&deleted.sid) else {
+            self.srs_status = Some(("edited subtitle track is gone".to_string(), Instant::now()));
+            return;
+        };
+        let index = deleted.index.min(lines.len());
+        lines.insert(index, deleted.cue.clone());
+        let lines = lines.clone();
+        let path = self.edited_cue_path(deleted.sid);
+        if let Err(error) = self.write_srt(&path, &lines) {
+            self.deleted_cues.push(deleted);
+            self.srs_status = Some((format!("cue undo failed: {error}"), Instant::now()));
+            return;
+        }
+        if let Err(error) = self.replace_subtitle_file(&path) {
+            self.deleted_cues.push(deleted);
+            self.srs_status = Some((format!("cue undo failed: {error}"), Instant::now()));
+            return;
+        }
+        self.srs_status = Some(("restored last deleted cue".to_string(), Instant::now()));
+    }
+
+    fn edited_cue_path(&self, sid: i64) -> PathBuf {
+        self.config_dir
+            .join(format!("edited-cues-{sid}-{}.srt", std::process::id()))
+    }
+
+    /// Remove a previously edited version of this track, then load `path`.
+    /// Reusing filenames is safe because the old edited track is removed by
+    /// sid before the new file is added.
+    fn replace_subtitle_file(&mut self, path: &Path) -> Result<(), String> {
+        let Some(mpv) = &mut self.mpv else {
+            return Err("no active player".to_string());
+        };
+        let key = path.to_string_lossy().to_string();
+        let old = mpv
+            .sub_tracks()
+            .into_iter()
+            .find(|track| track.external_filename.as_deref() == Some(key.as_str()))
+            .map(|track| track.id);
+        if let Some(id) = old {
+            mpv.command_line(&format!("sub-remove {id}"));
+        }
+        mpv.sub_add(&key);
+        let current_sid = mpv.current_sub_id();
+        // mpv can reuse the sid after sub-remove/sub-add, so a normal refresh
+        // would keep the cached cues from the pre-edit track.
+        if current_sid > 0 {
+            self.subs_parsed.remove(&current_sid);
+        }
+        self.tracked_primary_sid = -1;
+        self.refresh_subtitle_lists();
+        Ok(())
     }
 
     /// Paint command-palette windows ported from mpv's `show-command-palette`
@@ -2806,6 +2936,39 @@ impl PlayerApp {
                         ui.label(format!("audio device: {device}"));
                     }
                     ui.weak("Available devices are configured with mpv's --audio-device option.");
+                }
+                MediaMenuKind::RemoveSubtitleTracks => {
+                    let tracks = self
+                        .mpv
+                        .as_ref()
+                        .map(|mpv| mpv.sub_tracks())
+                        .unwrap_or_default();
+                    if tracks.is_empty() {
+                        ui.label("no subtitle track loaded");
+                    }
+                    let mut removed = None;
+                    for track in tracks {
+                        let mut label = if track.title.is_empty() {
+                            format!("track {}", track.id)
+                        } else {
+                            track.title.clone()
+                        };
+                        if !track.lang.is_empty() {
+                            label = format!("{label} — {}", track.lang);
+                        }
+                        if let Some(file) = &track.external_filename {
+                            label = format!("{label} · {file}");
+                        }
+                        if ui.button(format!("Remove {label}")).clicked() {
+                            removed = Some(track.id);
+                        }
+                    }
+                    if let Some(id) = removed {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.command_line(&format!("sub-remove {id}"));
+                        }
+                        self.media_menu = None;
+                    }
                 }
             });
         if !open {
@@ -3975,6 +4138,44 @@ mod tests {
         assert_eq!(end_action(true, false), EndAction::AdvanceLocal);
         assert_eq!(end_action(false, true), EndAction::AdvanceLocal);
         assert_eq!(end_action(false, false), EndAction::AdvanceLocal);
+    }
+
+    #[test]
+    fn cue_editing_serializes_srt_with_original_order() {
+        let cues = vec![
+            SubtitleInfo {
+                text: "second line".to_string(),
+                start: 1.0,
+                end: 2.5,
+            },
+            SubtitleInfo {
+                text: "third line".to_string(),
+                start: 3.0,
+                end: 4.0,
+            },
+        ];
+        let srt = cues_to_srt(&cues);
+        assert_eq!(
+            srt,
+            "1\n00:00:01,000 --> 00:00:02,500\nsecond line\n\n\
+             2\n00:00:03,000 --> 00:00:04,000\nthird line\n\n"
+        );
+    }
+
+    #[test]
+    fn deleted_cue_stores_index_and_original_timing() {
+        let cue = SubtitleInfo {
+            text: "gone".to_string(),
+            start: 0.25,
+            end: 1.25,
+        };
+        let deleted = DeletedCue {
+            sid: 12,
+            index: 3,
+            cue: cue.clone(),
+        };
+        assert_eq!(deleted.cue, cue);
+        assert_eq!(deleted.index, 3);
     }
 
     #[test]

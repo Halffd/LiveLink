@@ -920,6 +920,20 @@ impl MpvVideo {
         self.last_time
     }
 
+    /// Seconds of playback read straight from mpv, updating the cached value.
+    ///
+    /// The render loop refreshes `time_pos()` every frame, but a paused
+    /// window can receive a hotkey between property changes, so anything
+    /// that acts on the current subtitle must ask mpv rather than trust the
+    /// cache. Without this, pressing Delete on a paused cue can act on a
+    /// stale clock and delete nothing.
+    pub fn live_time_pos(&mut self) -> f64 {
+        if let Ok(t) = self.mpv.get_property::<f64>("time-pos") {
+            self.last_time = t;
+        }
+        self.last_time
+    }
+
     /// Duration of the current file in seconds (0 when unknown).
     pub fn duration(&mut self) -> f64 {
         if let Ok(d) = self.mpv.get_property::<f64>("duration") {

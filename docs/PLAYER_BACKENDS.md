@@ -212,10 +212,16 @@ LiveLink keys kept alongside them:
 | `F1` | toggle WhisperSubs panel |
 | `R` | toggle reading panel |
 | `A` | mine current line/selected word (reading panel) |
+| `Delete` | delete current subtitle cue and reload edited SRT |
+| `U` | undo last deleted subtitle cue |
+| `Shift+Delete` | open subtitle-track removal menu |
 
-Known limitation: Animebook's `Delete`/`U` caption deletion/undo is not ported.
-libmpv exposes `sub-remove` for whole tracks, not cue editing; implementing cue
-editing would require rewriting and reloading the current subtitle track.
+#### Cue editing
+
+`Delete` removes the currently visible parsed cue, writes the remaining cues to
+`<config-dir>/edited-cues-<sid>-<pid>.srt`, removes the previous edited track, and
+loads the new file. `U` restores the most recent deleted cue. `Shift+Delete`
+removes whole subtitle tracks through mpv `sub-remove`.
 
 #### mpv `input.conf` commands
 
