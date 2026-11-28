@@ -455,21 +455,31 @@ Environment overrides mirror the same pattern:
 | `WHISPER_NATIVE_MODEL_1`, `WHISPER_NATIVE_MODEL_2` | Native `ggml-*.bin` model files |
 | `WHISPER_NATIVE_MODEL_DIR_1`, `WHISPER_NATIVE_MODEL_DIR_2` | Native model directories |
 
-### The three capture modes (`backend: "native"`)
+### Native audio producers (`backend: "native"`)
 
-| `capture` | Where the audio comes from | Choose it when | Cost |
-|-----------|----------------------------|----------------|------|
-| `record` | the player's dumped audio file | the player cooperates and audio is already being written | needs a file to exist; nothing before playback starts |
-| `pa` | the system's audio output (PulseAudio, or PipeWire's monitor source) | a source the resolver cannot pull directly, and being able to hear it is enough | records what the speakers emit, so a muted screen yields silence; Linux-only |
-| `download` | a short `yt-dlp` / `streamlink` / `curl` run pulls the audio track | you want the cleanest possible audio | needs a working resolver and a destination that permits it; free for live |
+Capture and transcription are separate components. Every producer below
+returns the same 16 kHz mono samples, so Whisper does not know whether the
+audio came from a microphone, an application, a monitor, a livestream, or a
+WAV file.
 
-`pa` reads `LIVELINK_AUDIO_MONITOR` when set, otherwise the default
-PulseAudio monitor. On PipeWire desktops the PulseAudio compatibility layer
-serves the same name, so no extra plumbing is needed.
+| `capture` | Producer | Where the audio comes from | Choose it when | Cost |
+|-----------|----------|----------------------------|----------------|------|
+| `microphone` | `MicrophoneCapture` | an input device, via `parecord` | you want live speech in the room | needs a working input device; Linux-only |
+| `pipewire`, `pa` | `PipeWireMonitorCapture` | the system's audio output (PulseAudio, or PipeWire's monitor source) | a source the resolver cannot pull directly, and being able to hear it is enough | records what the speakers emit, so a muted screen yields silence; Linux-only |
+| `application` | `ApplicationCapture` | a specific PipeWire application node, via `pw-record` | one app's audio matters, not the whole desktop | needs a PipeWire node id; Linux-only |
+| `record` | `FileCapture` | the player's dumped audio file | the player cooperates and audio is already being written | needs a file to exist; nothing before playback starts |
+| `file` | `FileCapture` | a local media/WAV path passed as the source | you already have the file on disk | no capture tool; no network |
+| `download` | `FileCapture` | a short `yt-dlp` / `streamlink` / `curl` run pulls the audio track | you want the cleanest possible audio | needs a working resolver and a destination that permits it; free for live |
+
+`pipewire`/`pa` reads `LIVELINK_AUDIO_MONITOR` when set, otherwise the
+default PulseAudio monitor. On PipeWire desktops the PulseAudio
+compatibility layer serves the same name, so no extra plumbing is needed.
+`microphone` reads `LIVELINK_MICROPHONE`, otherwise `default`.
+`application` reads `LIVELINK_APP_AUDIO_NODE`, otherwise `default`.
 
 A transcript made while a screen is muted is the expected, documented
-behaviour of `record` and `download`; `pa` captures whatever is audible, so
-it needs a screen that is actually sounding.
+behaviour of `record` and `download`; `pipewire`/`pa` captures whatever is
+audible, so it needs a screen that is actually sounding.
 
 ## favorites.json
 

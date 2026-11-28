@@ -21,7 +21,6 @@ use crate::config::TranscriptConfig;
 use crate::core::orchestrator::{Orchestrator, StreamChangeEvent, StreamChangeKind};
 use crate::player_ui::control;
 use crate::services::whisper_api;
-use crate::services::whisper_native::capture;
 use crate::services::whisper_pool::WhisperWorkerPool;
 
 /// Poll interval for task status and growing subtitles.
@@ -293,27 +292,24 @@ let response = self
 
     /// The blocking body of [`Self::follow_native`].
     fn transcribe_native(&self, screen: u32, url: &str, position_ms: Option<u64>) {
-        use crate::services::whisper_native::{
-            capture::{download_command, run_pull},
-            engine,
-        };
+        use crate::services::whisper_native::{capture, engine};
 
         let config = &self.config;
         let cache = self.srt_path(url);
 
-        // 1. Engine.
+        // 1. Engine. It only ever sees samples, so the source is chosen
+        //    before inference and cannot branch inside the engine.
         let mut engine: Box<dyn engine::Transcriber> = engine::build_engine(config);
         if engine.model_name() == "disabled" {
             debug!(screen, "native transcription disabled; nothing to do");
             return;
         }
 
-        // 2. Capture.
-        // Where the media was when capture began, in milliseconds. `download`
-        // pulls the audio from the start of the file, so its cue times are
-        // file-relative; the player is somewhere else entirely. Without this
-        // offset every cue is early by exactly the position we joined at,
-        // which is the "subtitles drift further the longer I watch" symptom.
+        // 2. Capture. Where the media was when capture began, in
+        //    milliseconds. Pulled/downloaded audio is file-relative; the
+        //    player is somewhere else entirely. Without this offset every
+        //    cue is early by exactly the position we joined at, which is the
+        //    "subtitles drift further the longer I watch" symptom.
         //
         // The worker cannot read the player's clock itself (no position query
         // on the control protocol), so it is passed down from `handle`,
@@ -321,49 +317,24 @@ let response = self
         // can supply.
         let base_ms = position_ms.unwrap_or(0).max(0);
 
-        let (audio, source_label) = match config.capture.as_str() {
-            "pa" => match capture::run_pull(&capture::pa_command(&self.pa_target())) {
-                Ok(()) => match capture::read_audio(&self.pa_target()) {
-                    Ok(audio) => (audio, "pa"),
-                    Err(e) => {
-                        warn!(screen, error = %e, "pa capture produced no audio");
-                        return;
-                    }
-                },
-                Err(e) => {
-                    warn!(screen, error = %e, "pa capture failed (is parecord installed and a monitor source set?)");
-                    return;
-                }
-            },
-            "record" => match capture::read_audio(&self.record_target(screen)) {
-                Ok(audio) => (audio, "record"),
-                Err(e) => {
-                    warn!(
-                        screen,
-                        error = %e,
-                        path = %self.record_target(screen).display(),
-                        "record capture read failed (is the player dumping audio to this path?)"
-                    );
-                    return;
-                }
-            },
-            // Anything else (including the default) pulls the audio track.
-            _ => {
-                let target = self.download_target(url);
-                let command = download_command(config, url, &target);
-                match run_pull(&command) {
-                    Ok(()) => match capture::read_audio(&target) {
-                        Ok(audio) => (audio, "download"),
-                        Err(e) => {
-                            warn!(screen, error = %e, path = %target.display(), "downloaded audio unreadable");
-                            return;
-                        }
-                    },
-                    Err(e) => {
-                        warn!(screen, error = %e, cmd = %command.display(), "audio download failed");
-                        return;
-                    }
-                }
+        let producer = capture::AudioCapture::from_config(
+            config,
+            &self.config_dir.to_string_lossy(),
+            screen,
+            url,
+        );
+        let source_label = producer.label();
+        let audio = match producer.capture() {
+            Ok(audio) => audio,
+            Err(e) => {
+                warn!(
+                    screen,
+                    source = %source_label,
+                    error = %e,
+                    "{} capture failed",
+                    source_label
+                );
+                return;
             }
         };
 
@@ -466,38 +437,6 @@ let response = self
         // A closed window is the expected case (nothing to tell), so the send's
         // result carries no information worth surfacing.
         let _ = control::send_command_sync(self.control_port(screen), &self.sub_add_line(&cache));
-    }
-
-    /// Where `record` capture expects the player to have dumped audio.
-    ///
-    /// Per screen, because each screen is its own player: a shared path would
-    /// have screen 1's transcript produced from screen 2's audio.
-    fn record_target(&self, screen: u32) -> std::path::PathBuf {
-        capture::record_target(&self.audio_root(), screen)
-    }
-
-    /// Where `pa` capture writes the monitor recording.
-    fn pa_target(&self) -> std::path::PathBuf {
-        self.audio_root().join("pa.wav")
-    }
-
-    /// Where `download` capture writes the pulled audio track, named per
-    /// source so two screens never clobber each other.
-    fn download_target(&self, url: &str) -> std::path::PathBuf {
-        let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
-        self
-            .audio_root()
-            .join(format!("{:016x}.audio", hasher.finish()))
-    }
-
-    /// Root for all capture artifacts (one directory, modes aside).
-    fn audio_root(&self) -> std::path::PathBuf {
-        if self.config.audio_dir.trim().is_empty() {
-            self.transcripts_dir.clone()
-        } else {
-            std::path::PathBuf::from(&self.config.audio_dir)
-        }
     }
 
     /// The control port a screen's player window listens on.

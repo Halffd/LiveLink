@@ -3,16 +3,16 @@
 //! Two halves with a deliberate seam:
 //!
 //! - [`engine`] — whisper.cpp inference. It takes 16 kHz mono f32 and
-//!   returns segments. Nothing in it knows where the audio came from, so the
-//!   model, sampling and language logic can be tested and swapped without
-//!   touching capture.
-//! - [`capture`] — the three ways to get that audio, one behind one type:
+//!   returns segments. It does not know whether the audio came from a
+//!   microphone, an application, a monitor, a livestream, or a WAV file.
+//! - [`capture`] — the audio producers, all returning the same samples:
 //!
-//!   | `capture` | Where the audio comes from | Trade-offs |
+//!   | Producer | Config names | Where the audio comes from |
 //!   |---|---|---|
-//!   | `record`  | the player dumps it to a file (`--stream-record`) | cheapest; needs the player to cooperate |
-//!   | `pa`      | the system's audio output (PulseAudio / PipeWire monitor) | works for anything audible, but a muted screen records silence |
-//!   | `download`| a short yt-dlp / streamlink / curl subprocess pulls the audio track | cleanest; free for live; needs a working resolver |
+//!   | `MicrophoneCapture` | `microphone` | an input device, via `parecord` |
+//!   | `PipeWireMonitorCapture` | `pipewire`, `pa` | a PulseAudio/PipeWire monitor, via `parecord` |
+//!   | `ApplicationCapture` | `application` | a PipeWire application node, via `pw-record` |
+//!   | `FileCapture` | `file`, `record`, `download` | a media/WAV file, optionally pulled first by yt-dlp/streamlink/curl |
 //!
 //! The reference implementation for the engine is /host/captioner-rs
 //! (same whisper-rs version, same 16 kHz f32 target).

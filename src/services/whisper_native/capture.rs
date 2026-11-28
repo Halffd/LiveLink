@@ -1,20 +1,20 @@
-//! Getting audio into the native backend. Three ways, one behind one type,
-//! chosen by `capture` in config.
+//! Getting audio into the native backend. Four producers, one output type:
+//! 16 kHz mono f32 samples for [`crate::services::whisper_native::engine`].
 //!
-//! The selection matters because they fail differently, and the trade-offs
-//! are not interchangeable:
+//! The producers fail differently and are not interchangeable, but the
+//! transcription engine does not know which one ran:
 //!
-//! - **record** — ask the player to dump its audio to a file and read it.
-//!   Cheapest and most reliable, and it works while the stream plays, but it
-//!   needs the player to cooperate and cannot start before playback does.
-//! - **pa** — capture the system's audio output (PulseAudio monitor, or
-//!   PipeWire's monitor source). Works for anything audible, including a
-//!   screen showing a source that cannot be pulled directly, but it records
-//!   whatever the speakers emit, so a muted screen yields silence, and it is
-//!   Linux-only.
-//! - **download** — pull the audio track with yt-dlp / streamlink / curl and
-//!   read it. Cleanest audio, and free for live (the stream is fetched once),
-//!   but it needs a working resolver and a destination that permits it.
+//! - `MicrophoneCapture` — record an input device with `parecord`.
+//! - `PipeWireMonitorCapture` — record a PipeWire/PulseAudio monitor source
+//!   with `parecord` (what used to be called `pa`).
+//! - `ApplicationCapture` — record a specific PipeWire application node with
+//!   `pw-record`.
+//! - `FileCapture` — read a WAV/media file, optionally after a resolver pull
+//!   (what used to be called `download` or `record`).
+//!
+//! The old config names remain accepted, so an existing `record`, `pa`, or
+//! `download` config picks the corresponding producer without changing the
+//! downstream pipeline.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -41,6 +41,15 @@ pub fn record_args(out: &Path) -> Vec<String> {
 /// Named per screen so two screens never clobber each other.
 pub fn record_target(dir: &Path, screen: u32) -> PathBuf {
     dir.join(format!("screen-{screen}.mkv"))
+}
+
+/// Where a resolver-pulled audio track lands. Named per source so two
+/// screens never clobber each other.
+pub fn download_target(dir: &Path, url: &str) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    url.hash(&mut hasher);
+    dir.join(format!("{:016x}.audio", hasher.finish()))
 }
 
 /// The mpv arguments a player on `screen` needs so `record` capture has
@@ -186,15 +195,234 @@ pub fn download_command(config: &TranscriptConfig, url: &str, out: &Path) -> Pul
 /// True when a URL points at a media file directly (no resolver needed).
 pub fn is_direct_audio_url(url: &str) -> bool {
     let lowered = url.split('?').next().unwrap_or(url).to_lowercase();
-    [".m4a", ".mp3", ".aac", ".ogg", ".opus", ".wav", ".flac", ".webm"]
-        .iter()
-        .any(|ext| lowered.ends_with(ext))
+    [
+        ".m4a", ".mp3", ".aac", ".ogg", ".opus", ".wav", ".flac", ".webm",
+    ]
+    .iter()
+    .any(|ext| lowered.ends_with(ext))
 }
 
 /// How long a download may run before it is abandoned. Live streams have no
 /// end, so this must be finite; 10 minutes of audio is far more than a
 /// transcription chunk needs.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One audio producer. Implementations own how they get audio; callers only
+/// see samples or why they could not be produced.
+pub trait AudioProducer: Send {
+    /// Human-readable producer name, for logs.
+    fn label(&self) -> String;
+
+    /// Capture 16 kHz mono f32 samples.
+    fn capture(&self) -> Result<Vec<f32>, CaptureError>;
+}
+
+/// Record a microphone/input source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneCapture {
+    target: PathBuf,
+    device: String,
+}
+
+impl MicrophoneCapture {
+    pub fn new(target: PathBuf, device: String) -> Self {
+        Self { target, device }
+    }
+
+    /// The input device this capture will use, from
+    /// `LIVELINK_MICROPHONE` unless a device was supplied explicitly.
+    pub fn default_device() -> String {
+        std::env::var("LIVELINK_MICROPHONE")
+            .ok()
+            .filter(|device| !device.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    }
+}
+
+impl AudioProducer for MicrophoneCapture {
+    fn label(&self) -> String {
+        "microphone".to_string()
+    }
+
+    fn capture(&self) -> Result<Vec<f32>, CaptureError> {
+        run_pull(&parecord_command(&self.target, &self.device))?;
+        read_audio(&self.target)
+    }
+}
+
+/// Record a PulseAudio/PipeWire monitor source: what the speakers emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeWireMonitorCapture {
+    target: PathBuf,
+    device: String,
+}
+
+impl PipeWireMonitorCapture {
+    pub fn new(target: PathBuf, device: String) -> Self {
+        Self { target, device }
+    }
+}
+
+impl AudioProducer for PipeWireMonitorCapture {
+    fn label(&self) -> String {
+        "pipewire-monitor".to_string()
+    }
+
+    fn capture(&self) -> Result<Vec<f32>, CaptureError> {
+        run_pull(&parecord_command(&self.target, &self.device))?;
+        read_audio(&self.target)
+    }
+}
+
+/// Record a specific PipeWire application node. The node id is an operator
+/// decision (`LIVELINK_APP_AUDIO_NODE`), because guessing an application's
+/// sink/source node silently records the wrong app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationCapture {
+    target: PathBuf,
+    node: String,
+}
+
+impl ApplicationCapture {
+    pub fn new(target: PathBuf, node: String) -> Self {
+        Self { target, node }
+    }
+
+    /// The application node this capture will use, from
+    /// `LIVELINK_APP_AUDIO_NODE` unless one was supplied explicitly.
+    pub fn default_node() -> String {
+        std::env::var("LIVELINK_APP_AUDIO_NODE")
+            .ok()
+            .filter(|node| !node.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string())
+    }
+}
+
+impl AudioProducer for ApplicationCapture {
+    fn label(&self) -> String {
+        "application".to_string()
+    }
+
+    fn capture(&self) -> Result<Vec<f32>, CaptureError> {
+        run_pull(&pw_record_command(&self.target, &self.node))?;
+        read_audio(&self.target)
+    }
+}
+
+/// Read captured audio from a file. `pull` is optional: when present, the
+/// file is produced first (the existing `download` behavior); without it,
+/// this is a plain file/player-dump reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCapture {
+    path: PathBuf,
+    pull: Option<PullCommand>,
+}
+
+impl FileCapture {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, pull: None }
+    }
+
+    pub fn with_pull(path: PathBuf, pull: PullCommand) -> Self {
+        Self {
+            path,
+            pull: Some(pull),
+        }
+    }
+}
+
+impl AudioProducer for FileCapture {
+    fn label(&self) -> String {
+        if self.pull.is_some() {
+            "downloaded-file".to_string()
+        } else {
+            "file".to_string()
+        }
+    }
+
+    fn capture(&self) -> Result<Vec<f32>, CaptureError> {
+        if let Some(command) = &self.pull {
+            run_pull(command)?;
+        }
+        read_audio(&self.path)
+    }
+}
+
+/// The audio producer chosen for one transcription job. All variants emit
+/// the same samples, so the engine has no input-source branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCapture {
+    Microphone(MicrophoneCapture),
+    PipeWireMonitor(PipeWireMonitorCapture),
+    Application(ApplicationCapture),
+    File(FileCapture),
+}
+
+impl AudioCapture {
+    /// Build the producer a config asks for.
+    ///
+    /// `record` keeps the player-dump path but now goes through
+    /// `FileCapture`; `download` keeps the resolver step but also goes
+    /// through `FileCapture`. New `microphone`, `pipewire`, and `application`
+    /// names select their respective producers.
+    pub fn from_config(
+        config: &TranscriptConfig,
+        config_dir: &str,
+        screen: u32,
+        url: &str,
+    ) -> Self {
+        let root = super::audio_dir(config, config_dir);
+        match config.capture.trim().to_ascii_lowercase().as_str() {
+            "microphone" | "mic" => Self::Microphone(MicrophoneCapture::new(
+                root.join(format!("microphone-{screen}.wav")),
+                MicrophoneCapture::default_device(),
+            )),
+            "pipewire" | "pipewire-monitor" | "pa" | "pa-monitor" | "monitor" => {
+                Self::PipeWireMonitor(PipeWireMonitorCapture::new(
+                    root.join(format!("pipewire-monitor-{screen}.wav")),
+                    monitor_source(),
+                ))
+            }
+            "application" | "app" => Self::Application(ApplicationCapture::new(
+                root.join(format!("application-{screen}.wav")),
+                ApplicationCapture::default_node(),
+            )),
+            "record" => Self::File(FileCapture::new(record_target(&root, screen))),
+            "file" => Self::File(FileCapture::new(PathBuf::from(url))),
+            "download" | "pull" | _ => {
+                let target = download_target(&root, url);
+                let pull = download_command(config, url, &target);
+                Self::File(FileCapture::with_pull(target, pull))
+            }
+        }
+    }
+
+    /// Where a screen's player should dump audio when `record` is selected.
+    pub fn record_target_for(config: &TranscriptConfig, config_dir: &str, screen: u32) -> PathBuf {
+        record_target(&super::audio_dir(config, config_dir), screen)
+    }
+
+    /// Human-readable producer name, for logs.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Microphone(capture) => capture.label(),
+            Self::PipeWireMonitor(capture) => capture.label(),
+            Self::Application(capture) => capture.label(),
+            Self::File(capture) => capture.label(),
+        }
+    }
+
+    /// Capture samples for the transcription engine. The engine cannot tell
+    /// which producer ran.
+    pub fn capture(&self) -> Result<Vec<f32>, CaptureError> {
+        match self {
+            Self::Microphone(capture) => capture.capture(),
+            Self::PipeWireMonitor(capture) => capture.capture(),
+            Self::Application(capture) => capture.capture(),
+            Self::File(capture) => capture.capture(),
+        }
+    }
+}
 
 pub enum CaptureError {
     /// The capture tool is not installed.
@@ -238,15 +466,40 @@ pub fn monitor_source() -> String {
         .unwrap_or_else(|| "auto_null.monitor".to_string())
 }
 
-/// Build the command for the `pa` capture. Records the monitor source to a
-/// WAV so the reader gets a plain, seekable, well-known format.
-pub fn pa_command(out: &Path) -> PullCommand {
+/// Build a `parecord` command for one source and one WAV output. Used by
+/// both microphone and monitor capture; the source is what separates them.
+pub fn parecord_command(out: &Path, device: &str) -> PullCommand {
     PullCommand {
         program: "parecord".into(),
         args: vec![
             "--device".into(),
-            monitor_source(),
+            device.to_string(),
             "--file-format=wav".into(),
+            out.to_string_lossy().to_string(),
+        ],
+    }
+}
+
+/// Build the command for the `pa` capture. Records the monitor source to a
+/// WAV so the reader gets a plain, seekable, well-known format.
+pub fn pa_command(out: &Path) -> PullCommand {
+    parecord_command(out, &monitor_source())
+}
+
+/// Build the command for recording one PipeWire application node. Targets a
+/// node because a default source would capture whatever the runtime decides,
+/// not the application the operator asked for.
+pub fn pw_record_command(out: &Path, node: &str) -> PullCommand {
+    PullCommand {
+        program: "pw-record".into(),
+        args: vec![
+            "--target".into(),
+            node.to_string(),
+            "--format=s16".into(),
+            "--rate".into(),
+            "16000".into(),
+            "--channels".into(),
+            "1".into(),
             out.to_string_lossy().to_string(),
         ],
     }
@@ -284,7 +537,11 @@ pub fn run_pull(command: &PullCommand) -> Result<(), CaptureError> {
                     "{} exited with {}{}",
                     command.program,
                     status,
-                    if stderr.is_empty() { String::new() } else { format!(": {}", stderr.trim()) }
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", stderr.trim())
+                    }
                 )));
             }
             Ok(None) => {
@@ -321,7 +578,9 @@ pub fn tool_exists(program: &str) -> bool {
 }
 
 fn which(program: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else { return false };
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
     std::env::split_paths(&paths).any(|dir| {
         let candidate = dir.join(program);
         candidate.is_file()
@@ -348,7 +607,9 @@ pub fn read_audio(path: &Path) -> Result<Vec<f32>, CaptureError> {
     decode_with_ffmpeg(path)
 }
 
-fn decode_wav(reader: hound::WavReader<std::io::BufReader<std::fs::File>>) -> Result<Vec<f32>, CaptureError> {
+fn decode_wav(
+    reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+) -> Result<Vec<f32>, CaptureError> {
     let spec = reader.spec();
     let samples: Vec<f32> = reader
         .into_samples::<i16>()
@@ -371,12 +632,16 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, CaptureError> {
 
     let output = std::process::Command::new(program)
         .args([
-            "-v", "error",
+            "-v",
+            "error",
             "-i",
             &path.to_string_lossy(),
-            "-ac", "1",
-            "-ar", "16000",
-            "-f", "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
             "-",
         ])
         .output()
@@ -384,7 +649,10 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, CaptureError> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CaptureError::Failed(format!("ffmpeg decode: {}", stderr.trim())));
+        return Err(CaptureError::Failed(format!(
+            "ffmpeg decode: {}",
+            stderr.trim()
+        )));
     }
 
     let bytes = &output.stdout[..];
@@ -473,7 +741,10 @@ mod tests {
             SourceKind::of("https://www.kick.com/someguy/videos/abcde"),
             SourceKind::Video
         );
-        assert_eq!(SourceKind::of("https://www.twitch.tv/cellbit"), SourceKind::Live);
+        assert_eq!(
+            SourceKind::of("https://www.twitch.tv/cellbit"),
+            SourceKind::Live
+        );
         assert_eq!(
             SourceKind::of("https://www.niconico.jp/live/abcde"),
             SourceKind::Live
@@ -486,8 +757,14 @@ mod tests {
 
     #[test]
     fn direct_audio_is_a_local_file() {
-        assert_eq!(SourceKind::of("https://x.test/audio.m4a"), SourceKind::LocalFile);
-        assert_eq!(SourceKind::of("/home/user/anime.mkv"), SourceKind::LocalFile);
+        assert_eq!(
+            SourceKind::of("https://x.test/audio.m4a"),
+            SourceKind::LocalFile
+        );
+        assert_eq!(
+            SourceKind::of("/home/user/anime.mkv"),
+            SourceKind::LocalFile
+        );
     }
 
     #[test]
@@ -510,7 +787,10 @@ mod tests {
         let cfg = TranscriptConfig::default();
         let command = download_command(&cfg, "https://x.test/audio.m4a", Path::new("/tmp/a.m4a"));
         // Straight fetch: no yt-dlp flags, the url is the first argument.
-        assert_eq!(command.args.first().map(String::as_str), Some("https://x.test/audio.m4a"));
+        assert_eq!(
+            command.args.first().map(String::as_str),
+            Some("https://x.test/audio.m4a")
+        );
         assert!(!command.args.iter().any(|a| a == "bestaudio"));
         assert!(is_direct_audio_url("https://x.test/a.MP3?token=1"));
         assert!(!is_direct_audio_url("https://twitch.tv/x"));
@@ -535,12 +815,65 @@ mod tests {
     }
 
     #[test]
+    fn audio_producers_are_selected_by_config_name() {
+        let mut config = TranscriptConfig::default();
+        config.capture = "microphone".to_string();
+        let capture = AudioCapture::from_config(&config, "/tmp/config", 1, "https://x.test");
+        assert_eq!(capture.label(), "microphone");
+
+        config.capture = "application".to_string();
+        let app = AudioCapture::from_config(&config, "/tmp/config", 2, "https://x.test");
+        assert_eq!(app.label(), "application");
+        matches!(app, AudioCapture::Application(_));
+
+        config.capture = "pipewire".to_string();
+        let monitor = AudioCapture::from_config(&config, "/tmp/config", 3, "https://x.test");
+        assert_eq!(monitor.label(), "pipewire-monitor");
+        matches!(monitor, AudioCapture::PipeWireMonitor(_));
+
+        config.capture = "record".to_string();
+        let player_dump = AudioCapture::from_config(&config, "/tmp/config", 4, "https://x.test");
+        assert_eq!(player_dump.label(), "file");
+        matches!(player_dump, AudioCapture::File(_));
+    }
+
+    #[test]
+    fn microphone_and_monitor_commands_use_different_devices() {
+        let mic = parecord_command(Path::new("/tmp/mic.wav"), "mic-source");
+        assert_eq!(mic.program, "parecord");
+        assert!(mic.args.iter().any(|a| a == "mic-source"));
+
+        let monitor = pa_command(Path::new("/tmp/monitor.wav"));
+        assert!(monitor.args.iter().any(|a| a == "auto_null.monitor"));
+    }
+
+    #[test]
+    fn application_capture_targets_a_pipewire_node_at_16k_mono() {
+        let command = pw_record_command(Path::new("/tmp/app.wav"), "1234");
+        assert_eq!(command.program, "pw-record");
+        assert!(command.args.iter().any(|a| a == "1234"));
+        assert!(command.args.iter().any(|a| a == "--rate"));
+        assert!(command.args.iter().any(|a| a == "16000"));
+        assert!(command.args.iter().any(|a| a == "1"));
+    }
+
+    #[test]
+    fn file_capture_reports_missing_output_without_running_a_tool() {
+        let capture =
+            AudioCapture::File(FileCapture::new(PathBuf::from("/definitely/not/here.wav")));
+        assert!(matches!(capture.capture(), Err(CaptureError::NoOutput(_))));
+    }
+
+    #[test]
     fn unknown_tools_are_reported_not_guessed() {
         let err = run_pull(&PullCommand {
             program: "definitely-not-installed-tool-xyz".into(),
             args: vec![],
         });
-        assert!(matches!(err, Err(CaptureError::MissingTool(_))), "got {err:?}");
+        assert!(
+            matches!(err, Err(CaptureError::MissingTool(_))),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -549,7 +882,10 @@ mod tests {
         let stereo = vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
         let mono = resample_mono(&stereo, super::super::SAMPLE_RATE, 2).expect("mix");
         assert_eq!(mono.len(), 4);
-        assert!(mono.iter().all(|s| s.abs() < 1e-6), "stereo did not cancel: {mono:?}");
+        assert!(
+            mono.iter().all(|s| s.abs() < 1e-6),
+            "stereo did not cancel: {mono:?}"
+        );
     }
 
     #[test]
