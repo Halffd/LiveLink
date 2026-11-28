@@ -124,6 +124,163 @@ For each local series:
 Tracker requests run outside the UI thread and use finite connect and request
 timeouts.
 
+### Hotkeys: Animebook + mpv `input.conf` + settings
+
+Hotkeys are merged in this order:
+
+1. Built-in defaults that port Animebook's player keys and the player's own
+   library/reading shortcuts.
+2. Active bindings from an mpv `input.conf` file. Raw mpv commands run through
+   libmpv; command-palette/uosc script bindings map to the closest native
+   window. Later bindings for the same key win, like mpv.
+3. `hotkeys` overrides from `<config-dir>/player-ui.toml`.
+
+Reserved defaults stay available when the same key appears in `input.conf`:
+
+- `d` toggles the video library.
+- `y` toggles the **← Videos** button.
+- uppercase `Y` remains available for mpv's OSC toggle.
+
+Raw mpv commands from `input.conf` replace conflicting default keys. `ignore`
+unbinds. `input.conf` key names are case-sensitive: an unmodified uppercase key
+(`D`, `T`, `Y`) means Shift+key.
+
+#### Default Animebook-compatible keys
+
+| Key | Action |
+|---|---|
+| `Space` | play/pause |
+| `Enter` | replay current subtitle |
+| `S` | replay current subtitle |
+| `A` | previous subtitle |
+| `Alt+D` | next subtitle (`d` is reserved for library) |
+| `W`, `Up` | toggle primary subtitles |
+| `Shift+W`, `Shift+Up` | subtitle position up |
+| `Down` | replay current subtitle |
+| `Shift+Down` | subtitle position down |
+| `Left`, `Right` | seek ∓1s |
+| `Ctrl+Left`, `Ctrl+Right` | seek ∓15s |
+| `P` | cycle auto-pause mode |
+| `J` | cycle subtitle order |
+| `K` | open subtitle selection/list |
+| `.` | frame step |
+| `,` | frame back step |
+| `?` | open hotkey help |
+| `;` | open player settings |
+| `Shift+S` | save screenshot to temp |
+| `C` | copy current subtitle |
+| `N` | export current subtitle to `<config-dir>/current-subtitles.srt` |
+| `V` | toggle primary subtitles |
+| `Shift+V` | toggle stacked secondary subtitles |
+| `Alt+V` | toggle ASS override |
+| `O` | inferred Animebook episode search |
+| `Shift+O` | edit title, preserve inferred episode |
+| `Alt+O` | edit title and episode |
+| `B` | toggle channel panel (Animebook sidebar) |
+| `T` | cycle audio track |
+| `Escape` | hide transient UI |
+| `PageDown`, `PageUp` | seek ±87s |
+| `Shift+PageDown`, `Shift+PageUp` | playlist next/previous |
+| `G`, `H` | primary subtitle font size down/up |
+| `Shift+G`, `Shift+H` | secondary subtitle font size down/up |
+| `-`, `=` | all-lane subtitle font size down/up |
+| `L` | open subtitle list |
+| `Shift+L` | open subtitle selection |
+| `Z`, `X` | primary subtitle delay earlier/later |
+| `Shift+Z`, `Shift+X` | secondary subtitle delay earlier/later |
+| `Home`, `End` | seek start/end |
+| `0`-`9` | seek to percent of duration |
+
+LiveLink keys kept alongside them:
+
+| Key | Action |
+|---|---|
+| `d` | toggle video library |
+| `y` | toggle **← Videos** button |
+| `m` | mute |
+| `f` | fullscreen |
+| `[` | subtitle scale down |
+| `]` | subtitle scale up |
+| `Ctrl+[`, `Ctrl+]` | primary subtitle delay |
+| `Ctrl+Shift+[`, `Ctrl+Shift+]` | secondary subtitle delay |
+| `Ctrl+M` | cycle subtitle mode |
+| `Ctrl+S` | toggle stacked subtitles |
+| `Ctrl+A` | cycle video aspect |
+| `Ctrl+Up`, `Ctrl+Down` | volume up/down |
+| `Ctrl+Q` | quit and save watch-later state |
+| `F1` | toggle WhisperSubs panel |
+| `R` | toggle reading panel |
+| `A` | mine current line/selected word (reading panel) |
+
+#### mpv `input.conf` commands
+
+The file is located in this order when `mpv_input_conf` is empty:
+
+1. `<config-dir>/input.conf`
+2. `<config-dir>/mpv/input.conf`
+3. `$HOME/.config/mpv/input.conf`
+
+Examples from an mpv file are loaded as raw commands, including:
+
+- `RIGHT` / `LEFT` → `no-osd seek 1 exact`
+- `Shift+RIGHT` / `Shift+LEFT` → `no-osd seek 5 exact`
+- `Shift+UP` / `Shift+DOWN` → `no-osd seek 30/-30 exact`
+- `a`, `d`, `w`, `down` → `no-osd sub-seek -1/1/0/0`
+- `7`, `8`, `6`, `5` → mpv video pan
+- `1`, `2`, `Ctrl+1`, `Ctrl+2` → mpv video zoom
+- `=` → reset video zoom/pan
+- `T`, `R` → mpv subtitle position
+- `q` → `quit-watch-later`
+- `3`, `4` → frame back/step
+- `alt+.`, `alt+,` → playlist next/previous
+- `-` → cycle OSD level
+- `Ctrl+\` → seek 90
+- `Z`, `X` → subtitle delay
+- `alt+1` … `alt+8` → contrast/brightness/gamma/saturation
+- `Ctrl+PGUP`, `Ctrl+PGDWN` → playlist next/previous
+- `Ctrl+A` → cycle video aspect
+- `D` (uppercase) → cycle deinterlace
+- `Y` (uppercase) → toggle OSC/controls
+- `y` is reserved for **← Videos**, so bind another key if mpv's `y`
+  toggle-ui is required.
+
+Command-palette and uosc script bindings map to native equivalents:
+
+| mpv command | Native action |
+|---|---|
+| `command_palette … bindings` | open hotkey help |
+| `command_palette … commands` | open player settings |
+| `command_palette … options` | open player settings |
+| `command_palette … properties` | open properties menu |
+| `command_palette … playlist` | open playlist menu |
+| `command_palette … chapters` | open chapters menu |
+| `command_palette … audio` | open audio tracks menu |
+| `command_palette … subtitles` | open subtitle selection |
+| `command_palette … video` | open video tracks menu |
+| `command_palette … profiles` | profiles note |
+| `command_palette … audio-devices` | open audio devices menu |
+| `uosc/toggle-ui`, `toggle-elements`, `set-min-visibility` | hide transient UI |
+| `osc/visibility`, `cycle-values osc` | control overlay mode |
+| `uosc/load-subtitles` | open subtitle selection |
+
+#### Settings example
+
+```toml
+mpv_input_conf = "/home/void/.config/mpv/input.conf"
+
+[hotkeys]
+"?" = "open_hotkey_help"
+"Ctrl+P" = "toggle_pause"
+"d" = "mpv: cycle pause"
+"Escape" = "ignore"
+"Shift+9" = "mpv: add sub-delay +0.1"
+```
+
+Hotkey actions are named strings from `AppAction::name()` in
+`src/player_ui/hotkeys.rs`; `mpv: <command>` binds a raw mpv input command;
+`ignore` removes a binding. Applied changes rebuild the merged map after
+**Apply** in Player settings.
+
 ## Choosing
 
 - Want the learning features (whisper panel, reading mode, SRS notes,

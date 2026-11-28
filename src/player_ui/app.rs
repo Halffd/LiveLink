@@ -10,6 +10,7 @@ use eframe::egui;
 
 use crate::core::subtitles::{resolve_delay, SubtitleMode, MAX_SUB_DELAY};
 use crate::player_ui::control::{PlayerCommand, QueryHub};
+use crate::player_ui::hotkeys::{AppAction, HotkeyCommand, HotkeyConfig};
 use crate::player_ui::settings::{
     PlayerUiSettings, CONTROLS_ALWAYS, CONTROLS_AUTO, CONTROLS_NEVER,
 };
@@ -136,6 +137,32 @@ fn paint_ruby_line(
     }
 }
 
+/// One native command-palette menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaMenuKind {
+    AudioTracks,
+    VideoTracks,
+    Chapters,
+    Playlist,
+    Properties,
+    Profiles,
+    AudioDevices,
+}
+
+impl MediaMenuKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::AudioTracks => "Audio tracks",
+            Self::VideoTracks => "Video tracks",
+            Self::Chapters => "Chapters",
+            Self::Playlist => "Playlist",
+            Self::Properties => "Properties",
+            Self::Profiles => "Profiles",
+            Self::AudioDevices => "Audio devices",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndAction {
     /// Move within the window's own playlist
@@ -157,6 +184,35 @@ fn end_action(server_driven: bool, has_server: bool) -> EndAction {
 /// transition stop; a stop while playing is always a real stop.
 fn apply_stop(server_driven: bool, playing: bool) -> bool {
     !server_driven || playing
+}
+
+/// `mm:ss` / `h:mm:ss` for menus.
+fn format_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "00:00".to_string();
+    }
+    let total = seconds.round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// SRT timestamp (`hh:mm:ss,mmm`) used by subtitle export.
+fn srt_timestamp(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "00:00:00,000".to_string();
+    }
+    let milliseconds = (seconds * 1000.0).round() as u64;
+    let hours = milliseconds / 3_600_000;
+    let minutes = (milliseconds % 3_600_000) / 60_000;
+    let seconds = (milliseconds % 60_000) / 1000;
+    let milliseconds = milliseconds % 1000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{milliseconds:03}")
 }
 
 pub struct PlayerApp {
@@ -190,6 +246,14 @@ pub struct PlayerApp {
     control_port: Option<u16>,
     last_pointer_move: Option<Instant>,
     settings_open: bool,
+    /// Native command-palette/menu currently open.
+    media_menu: Option<MediaMenuKind>,
+    /// Whether the hotkey-help table is open.
+    hotkey_help_open: bool,
+    /// Draft key text for the settings hotkey editor.
+    hotkey_edit_key: String,
+    /// Draft action text for the settings hotkey editor.
+    hotkey_edit_value: String,
     theme_applied: bool,
     /// Slider position while the user is dragging the seek bar.
     seek_drag: Option<f64>,
@@ -247,6 +311,8 @@ pub struct PlayerApp {
     srs_rx: Option<std::sync::mpsc::Receiver<String>>,
     /// True while a mining job is running.
     srs_busy: bool,
+    /// Merged Animebook / mpv / settings hotkey map.
+    hotkeys: super::hotkeys::HotkeyConfig,
     /// Receiver for torrent helper results (worker thread).
     torrent_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// True while the torrent helper resolves.
@@ -390,6 +456,11 @@ impl PlayerApp {
         let (post_tx, post_rx) = std::sync::mpsc::channel();
         let tracker_credentials =
             super::tracker::TrackerCredentials::from_player_settings(&settings);
+        let hotkeys = super::hotkeys::HotkeyConfig::load(
+            &settings.hotkeys,
+            &settings.mpv_input_conf,
+            &window.config_dir,
+        );
 
         let mut app = Self {
             mpv,
@@ -416,6 +487,10 @@ impl PlayerApp {
             control_port: window.control_port,
             last_pointer_move: None,
             settings_open: false,
+            media_menu: None,
+            hotkey_help_open: false,
+            hotkey_edit_key: String::new(),
+            hotkey_edit_value: String::new(),
             theme_applied: false,
             seek_drag: None,
             sub_list_open: false,
@@ -444,6 +519,7 @@ impl PlayerApp {
             video_warning: None,
             srs_rx: None,
             srs_busy: false,
+            hotkeys,
             torrent_rx: None,
             torrent_busy: false,
             reading_open: false,
@@ -2084,6 +2160,675 @@ impl PlayerApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.settings.fullscreen));
     }
 
+    /// Run every hotkey pressed this frame. Each key executes once because
+    /// these bindings react to `key_pressed`, not key repeat.
+    fn run_hotkeys(&mut self, ctx: &egui::Context) {
+        // The browser screen owns Escape/Enter. Let it handle those keys and
+        // keep only library and episode-search shortcuts live there.
+        let input = ctx.input(|input| input.clone());
+        let commands = self.hotkeys.pressed(&input);
+        for command in commands {
+            if self.browser_open {
+                let allowed = matches!(
+                    command,
+                    HotkeyCommand::App(
+                        AppAction::EpisodeSearch
+                            | AppAction::EpisodeSearchEditTitle
+                            | AppAction::EpisodeSearchEditTitleOnly
+                            | AppAction::ToggleBackButton
+                            | AppAction::ToggleBrowser
+                    )
+                );
+                if !allowed {
+                    continue;
+                }
+            }
+            self.run_hotkey_command(command, ctx);
+        }
+    }
+
+    fn run_hotkey_command(&mut self, command: HotkeyCommand, ctx: &egui::Context) {
+        match command {
+            HotkeyCommand::Mpv(command) => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.command_line(&command);
+                }
+            }
+            HotkeyCommand::App(action) => self.run_app_action(action, ctx),
+        }
+    }
+
+    fn run_app_action(&mut self, action: AppAction, ctx: &egui::Context) {
+        use AppAction::*;
+
+        match action {
+            TogglePause => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.set_paused(!mpv.paused);
+                }
+            }
+            SeekForward(seconds) => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.seek_relative(f64::from(seconds));
+                }
+            }
+            SeekBackward(seconds) => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.seek_relative(-f64::from(seconds));
+                }
+            }
+            SeekPercent(percent) => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.seek_percent(f64::from(percent));
+                }
+            }
+            SeekStart => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.seek_absolute(0.0);
+                }
+            }
+            SeekEnd => {
+                let duration = self.clock().1;
+                if duration > 0.0 {
+                    if let Some(mpv) = &mut self.mpv {
+                        mpv.seek_absolute((duration - 0.1).max(0.0));
+                    }
+                }
+            }
+            FrameStep => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.frame_step();
+                }
+            }
+            FrameBackStep => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.frame_back_step();
+                }
+            }
+            PlayNext => self.navigate(1),
+            PlayPrevious => self.navigate(-1),
+            SpeedUp => self.step_speed(0.05),
+            SpeedDown => self.step_speed(-0.05),
+            SpeedReset => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.set_speed(1.0);
+                }
+                self.srs_status = Some(("speed 1.00".to_string(), Instant::now()));
+            }
+            VolumeUp => self.step_volume(5),
+            VolumeDown => self.step_volume(-5),
+            ToggleMute => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.set_mute(!mpv.muted());
+                }
+            }
+
+            ToggleFullscreen => {
+                self.settings.fullscreen = !self.settings.fullscreen;
+                self.apply_viewport_settings(ctx);
+                self.save_settings();
+            }
+            ToggleControls => {
+                self.settings.controls = match self.settings.controls.as_str() {
+                    CONTROLS_AUTO => CONTROLS_ALWAYS,
+                    CONTROLS_ALWAYS => CONTROLS_NEVER,
+                    _ => CONTROLS_AUTO,
+                }
+                .to_string();
+                self.save_settings();
+            }
+            ToggleUi => {
+                self.channels_open = false;
+                self.ws_open = false;
+                self.reading_open = false;
+                self.sub_list_open = false;
+                self.settings_open = false;
+                self.hotkey_help_open = false;
+                self.media_menu = None;
+                self.close_video_browser();
+            }
+            ToggleSettings => self.settings_open = !self.settings_open,
+            ToggleHotkeyHelp => self.hotkey_help_open = !self.hotkey_help_open,
+            ToggleBrowser => {
+                if self.browser_open {
+                    self.close_video_browser();
+                } else {
+                    self.open_video_browser();
+                }
+            }
+            ToggleBackButton => self.back_button_visible = !self.back_button_visible,
+            ToggleReadingPanel => self.reading_open = !self.reading_open,
+            ToggleWhisperPanel => self.ws_open = !self.ws_open,
+            ToggleChannelPanel => self.channels_open = !self.channels_open,
+            MineWord => self.mine_selected_word(),
+            ToggleWordPopup => self.popup_locked = !self.popup_locked,
+
+            EpisodeSearch => self.open_episode_search(ctx, None),
+            EpisodeSearchEditTitle => {
+                self.open_episode_search(ctx, Some(super::browser::EpisodeDialogMode::Both))
+            }
+            EpisodeSearchEditTitleOnly => {
+                self.open_episode_search(ctx, Some(super::browser::EpisodeDialogMode::TitleOnly))
+            }
+
+            ReplayCurrentSubtitle => {
+                if let Some(index) = self.current_line_index() {
+                    if let Some(line) = self.subtitle_line_at(index) {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.seek_absolute(line.start);
+                        }
+                        return;
+                    }
+                }
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.command_line("sub-seek 0");
+                }
+            }
+            PreviousSubtitle => self.step_subtitle(-1),
+            NextSubtitle => self.step_subtitle(1),
+            TogglePrimarySubtitles => self.toggle_primary_lane(),
+            ToggleSecondarySubtitles => self.toggle_secondary(),
+            ToggleAssOverride => {
+                self.settings.sub_ass_override = !self.settings.sub_ass_override;
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            CycleSubtitleMode => self.cycle_sub_mode(),
+            CycleSubtitleTrack => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.cycle_sub();
+                }
+            }
+            OpenSubtitleList | OpenSubtitleSelection => {
+                self.sub_list_open = true;
+                self.refresh_subtitle_lists();
+            }
+            OpenAudioTracks => self.media_menu = Some(MediaMenuKind::AudioTracks),
+            OpenVideoTracks => self.media_menu = Some(MediaMenuKind::VideoTracks),
+            OpenChapters => self.media_menu = Some(MediaMenuKind::Chapters),
+            OpenPlaylist => self.media_menu = Some(MediaMenuKind::Playlist),
+            OpenOptions => self.settings_open = true,
+            OpenProperties => self.media_menu = Some(MediaMenuKind::Properties),
+            OpenProfiles => self.media_menu = Some(MediaMenuKind::Profiles),
+            OpenAudioDevices => self.media_menu = Some(MediaMenuKind::AudioDevices),
+
+            SubtitlePositionUp => {
+                self.settings.sub_pos = (self.settings.sub_pos + 1).clamp(0, 100);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            SubtitlePositionDown => {
+                self.settings.sub_pos = (self.settings.sub_pos - 1).clamp(0, 100);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            SubtitleScaleUp => {
+                self.settings.sub_scale = (self.settings.sub_scale * 1.1).clamp(0.1, 5.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            SubtitleScaleDown => {
+                self.settings.sub_scale = (self.settings.sub_scale / 1.1).clamp(0.1, 5.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            PrimarySubtitleFontSizeUp | SecondarySubtitleFontSizeUp | SubtitleFontSizeUpAll => {
+                self.settings.sub_font_size = (self.settings.sub_font_size + 0.1).max(0.1);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            PrimarySubtitleFontSizeDown
+            | SecondarySubtitleFontSizeDown
+            | SubtitleFontSizeDownAll => {
+                self.settings.sub_font_size = (self.settings.sub_font_size - 0.1).max(0.1);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            PrimarySubtitleWeightUp
+            | SecondarySubtitleWeightUp
+            | PrimarySubtitleWeightDown
+            | SecondarySubtitleWeightDown => {
+                self.srs_status = Some((
+                    "font weight is not available in libmpv".to_string(),
+                    Instant::now(),
+                ));
+            }
+            PrimarySubtitleShadowUp | SecondarySubtitleShadowUp => {
+                self.settings.sub_border_size += 0.1;
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            PrimarySubtitleShadowDown | SecondarySubtitleShadowDown => {
+                self.settings.sub_border_size = (self.settings.sub_border_size - 0.1).max(0.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            PrimarySubtitleDelayEarlier => self.nudge_delay(false, -0.1),
+            PrimarySubtitleDelayLater => self.nudge_delay(false, 0.1),
+            SecondarySubtitleDelayEarlier => self.nudge_delay(true, -0.1),
+            SecondarySubtitleDelayLater => self.nudge_delay(true, 0.1),
+
+            CopyCurrentSubtitle => {
+                if let Some(line) = self.current_line() {
+                    ctx.copy_text(line.text);
+                    self.srs_status = Some(("subtitle copied".to_string(), Instant::now()));
+                } else {
+                    self.srs_status = Some(("no subtitle to copy".to_string(), Instant::now()));
+                }
+            }
+            ExportCurrentSubtitle => self.export_current_subtitle(),
+            CopyScreenshot => {
+                let path = std::env::temp_dir()
+                    .join("livelink-screenshots")
+                    .join(format!("{}.png", crate::player_ui::srs::artifact_stem()));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.screenshot_to_file(&path.to_string_lossy());
+                }
+                self.srs_status = Some((
+                    format!("screenshot saved to {}", path.display()),
+                    Instant::now(),
+                ));
+            }
+
+            VideoPanRight => {
+                self.settings.video_pan_x = (self.settings.video_pan_x + 0.1).clamp(-1.0, 1.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            VideoPanLeft => {
+                self.settings.video_pan_x = (self.settings.video_pan_x - 0.1).clamp(-1.0, 1.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            VideoPanDown => {
+                self.settings.video_pan_y = (self.settings.video_pan_y + 0.1).clamp(-1.0, 1.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            VideoPanUp => {
+                self.settings.video_pan_y = (self.settings.video_pan_y - 0.1).clamp(-1.0, 1.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            VideoZoomIn => {
+                self.settings.video_zoom = (self.settings.video_zoom + 0.1).clamp(0.1, 10.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            VideoZoomOut => {
+                self.settings.video_zoom = (self.settings.video_zoom - 0.1).clamp(0.1, 10.0);
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            ResetVideoGeometry => {
+                self.settings.video_pan_x = 0.0;
+                self.settings.video_pan_y = 0.0;
+                self.settings.video_zoom = 1.0;
+                self.apply_sub_settings();
+                self.save_settings();
+            }
+            ContrastDown => self.adjust_video_number("contrast", -1.0),
+            ContrastUp => self.adjust_video_number("contrast", 1.0),
+            BrightnessDown => self.adjust_video_number("brightness", -1.0),
+            BrightnessUp => self.adjust_video_number("brightness", 1.0),
+            GammaDown => self.adjust_video_number("gamma", -1.0),
+            GammaUp => self.adjust_video_number("gamma", 1.0),
+            SaturationDown => self.adjust_video_number("saturation", -1.0),
+            SaturationUp => self.adjust_video_number("saturation", 1.0),
+            CycleVideoAspect => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.cycle_string_values(
+                        "video-aspect-override",
+                        &["16:9", "4:3", "2.35:1", "-1"],
+                    );
+                }
+            }
+            ToggleDeinterlace => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.cycle_string_values("deinterlace", &["no", "yes"]);
+                }
+            }
+
+            CycleAutoPauseMode => {
+                self.settings.sub_pause_end = !self.settings.sub_pause_end;
+                self.paused_for_subtitle = false;
+                self.save_settings();
+                self.srs_status = Some((
+                    format!(
+                        "auto-pause: {}",
+                        if self.settings.sub_pause_end {
+                            "on subtitle end"
+                        } else {
+                            "disabled"
+                        }
+                    ),
+                    Instant::now(),
+                ));
+            }
+            CycleAudioTrack => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.command_line("cycle audio");
+                }
+            }
+            CycleSubtitleOrder => {
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.command_line("cycle sub down");
+                }
+            }
+            QuitWithWatchLater => {
+                self.save_local_progress(true);
+                self.save_settings();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn step_speed(&mut self, delta: f64) {
+        let Some(mpv) = &mut self.mpv else {
+            return;
+        };
+        let speed = (mpv.speed() + delta).clamp(0.25, 4.0);
+        mpv.set_speed(speed);
+        self.srs_status = Some((format!("speed {speed:.2}"), Instant::now()));
+    }
+
+    fn step_volume(&mut self, delta: i64) {
+        if let Some(mpv) = &mut self.mpv {
+            let volume = (mpv.volume + delta).clamp(0, 130);
+            mpv.set_volume(volume);
+            self.settings.volume = volume;
+        }
+    }
+
+    fn adjust_video_number(&mut self, property: &str, delta: f64) {
+        if let Some(mpv) = &mut self.mpv {
+            mpv.add_number_property(property, delta);
+        }
+    }
+
+    fn subtitle_line_at(&self, index: usize) -> Option<SubtitleInfo> {
+        self.subs_parsed
+            .get(&self.tracked_primary_sid)
+            .and_then(|lines| lines.get(index))
+            .cloned()
+    }
+
+    fn step_subtitle(&mut self, direction: i32) {
+        let Some(current) = self.current_line_index() else {
+            if let Some(mpv) = &mut self.mpv {
+                mpv.seek_relative(f64::from(direction * 3));
+            }
+            return;
+        };
+        let next = if direction < 0 {
+            current.checked_sub(1)
+        } else {
+            Some(current + 1)
+        };
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(line) = self.subtitle_line_at(next) {
+            if let Some(mpv) = &mut self.mpv {
+                mpv.seek_absolute(line.start);
+            }
+        }
+    }
+
+    fn open_episode_search(
+        &mut self,
+        _ctx: &egui::Context,
+        mode: Option<super::browser::EpisodeDialogMode>,
+    ) {
+        let selected = self.browser.selected_path().map(PathBuf::from);
+        let current = PathBuf::from(&self.current_source);
+        let path = selected
+            .filter(|path| path.is_file())
+            .or_else(|| current.is_file().then_some(current));
+
+        match mode {
+            Some(mode) => {
+                if let Some(path) = path {
+                    self.browser.open_episode_dialog(&path, mode);
+                } else {
+                    self.browser.open_empty_episode_dialog();
+                }
+                self.open_video_browser();
+            }
+            None => {
+                if let Some((series, episode)) = path
+                    .as_deref()
+                    .and_then(|path| self.browser.inferred_episode(path))
+                {
+                    if series.trim().is_empty() {
+                        self.browser.open_empty_episode_dialog();
+                        self.open_video_browser();
+                    } else {
+                        let url = super::external::discussion_url(
+                            super::external::DiscussionService::Desuarchive,
+                            &series,
+                            episode,
+                        );
+                        if let Err(error) = super::external::open_url(&url) {
+                            tracing::warn!(error = %error, "failed to open inferred episode search");
+                        }
+                    }
+                } else {
+                    self.browser.open_empty_episode_dialog();
+                    self.open_video_browser();
+                }
+            }
+        }
+    }
+
+    fn export_current_subtitle(&mut self) {
+        let lines = self
+            .subs_parsed
+            .get(&self.tracked_primary_sid)
+            .cloned()
+            .unwrap_or_default();
+        if lines.is_empty() {
+            self.srs_status = Some((
+                "no parsed subtitle lines to export".to_string(),
+                Instant::now(),
+            ));
+            return;
+        }
+        let mut srt = String::new();
+        for (index, line) in lines.iter().enumerate() {
+            srt.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                index + 1,
+                srt_timestamp(line.start),
+                srt_timestamp(line.end),
+                line.text.trim()
+            ));
+        }
+        let path = self.config_dir.join("current-subtitles.srt");
+        match std::fs::write(&path, srt) {
+            Ok(()) => {
+                self.srs_status = Some((
+                    format!("subtitles exported to {}", path.display()),
+                    Instant::now(),
+                ))
+            }
+            Err(error) => {
+                self.srs_status = Some((format!("subtitle export failed: {error}"), Instant::now()))
+            }
+        }
+    }
+
+    /// Paint command-palette windows ported from mpv's `show-command-palette`
+    /// bindings. These use real mpv track/chapter data, not placeholder rows.
+    fn paint_media_menu(&mut self, ctx: &egui::Context) {
+        if self.browser_open {
+            return;
+        }
+        let Some(kind) = self.media_menu else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(kind.title())
+            .open(&mut open)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| match kind {
+                MediaMenuKind::AudioTracks | MediaMenuKind::VideoTracks => {
+                    let wanted = if kind == MediaMenuKind::VideoTracks {
+                        "video"
+                    } else {
+                        "audio"
+                    };
+                    let tracks = self
+                        .mpv
+                        .as_mut()
+                        .map(|mpv| mpv.tracks())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|track| track.kind == wanted)
+                        .collect::<Vec<_>>();
+                    if tracks.is_empty() {
+                        ui.label("no track loaded");
+                    }
+                    let mut picked = None;
+                    for track in tracks {
+                        let mut label = if track.title.is_empty() {
+                            track.id.to_string()
+                        } else {
+                            track.title.clone()
+                        };
+                        if !track.lang.is_empty() {
+                            label = format!("{label} — {}", track.lang);
+                        }
+                        if ui.selectable_label(track.selected, label).clicked() {
+                            picked = Some(track.id);
+                        }
+                    }
+                    if let Some(id) = picked {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.select_track(wanted, id);
+                        }
+                    }
+                }
+                MediaMenuKind::Chapters => {
+                    let chapters = self
+                        .mpv
+                        .as_mut()
+                        .map(|mpv| mpv.chapters())
+                        .unwrap_or_default();
+                    if chapters.is_empty() {
+                        ui.label("no chapters");
+                    }
+                    let mut picked = None;
+                    for chapter in chapters {
+                        if ui
+                            .button(format!(
+                                "{} · {}",
+                                chapter.title,
+                                format_time(chapter.seconds)
+                            ))
+                            .clicked()
+                        {
+                            picked = Some(chapter.seconds);
+                        }
+                    }
+                    if let Some(seconds) = picked {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.seek_absolute(seconds);
+                        }
+                    }
+                }
+                MediaMenuKind::Playlist => {
+                    let mut picked = None;
+                    for (index, entry) in self.playlist.clone().iter().enumerate() {
+                        if ui.selectable_label(index == self.index, entry).clicked() {
+                            picked = Some(index);
+                        }
+                    }
+                    if let Some(index) = picked {
+                        self.index = index;
+                        self.load_current();
+                    }
+                }
+                MediaMenuKind::Properties => {
+                    let (position, duration) = self.clock();
+                    ui.label(format!("media: {}", self.current_source));
+                    ui.label(format!("time: {position:.1} / {duration:.1}"));
+                    if let Some(mpv) = &mut self.mpv {
+                        let state = mpv.video_state();
+                        ui.label(format!(
+                            "video: {} {}x{}",
+                            state.format, state.width, state.height
+                        ));
+                        ui.label(format!("audio device: {}", mpv.audio_device()));
+                        let title = mpv.media_title();
+                        if !title.is_empty() {
+                            ui.label(format!("title: {title}"));
+                        }
+                    }
+                }
+                MediaMenuKind::Profiles => {
+                    ui.label("Profiles are not stored in this player; use Player settings.");
+                }
+                MediaMenuKind::AudioDevices => {
+                    let device = self
+                        .mpv
+                        .as_mut()
+                        .map(|mpv| mpv.audio_device())
+                        .unwrap_or_default();
+                    if device.is_empty() {
+                        ui.label("audio device: unknown");
+                    } else {
+                        ui.label(format!("audio device: {device}"));
+                    }
+                    ui.weak("Available devices are configured with mpv's --audio-device option.");
+                }
+            });
+        if !open {
+            self.media_menu = None;
+        }
+    }
+
+    /// Native hotkey table loaded from the merged hotkey configuration.
+    fn paint_hotkey_help(&mut self, ctx: &egui::Context) {
+        if !self.hotkey_help_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Hotkeys")
+            .open(&mut open)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                for (hotkey, command) in self.hotkeys.bindings() {
+                    let action = match command {
+                        HotkeyCommand::App(action) => action.name().to_string(),
+                        HotkeyCommand::Mpv(command) => format!("mpv: {command}"),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.monospace(hotkey.display());
+                        ui.label(action);
+                    });
+                }
+            });
+        if !open {
+            self.hotkey_help_open = false;
+        }
+    }
+
+    /// Rebuild the merged hotkey map after settings changed the map or its mpv
+    /// `input.conf` path. Hotkey actions themselves do not call this.
+    fn reload_hotkeys(&mut self) {
+        self.hotkeys = HotkeyConfig::load(
+            &self.settings.hotkeys,
+            &self.settings.mpv_input_conf,
+            &self.config_dir,
+        );
+    }
+
     fn save_settings(&mut self) {
         let tracker_credentials =
             super::tracker::TrackerCredentials::from_player_settings(&self.settings);
@@ -3024,12 +3769,79 @@ impl PlayerApp {
                     "Environment overrides: LIVELINK_ANILIST_TOKEN, LIVELINK_MAL_CLIENT_ID, LIVELINK_MAL_TOKEN",
                 );
                 ui.separator();
+                ui.heading("Hotkeys");
+                ui.horizontal(|ui| {
+                    ui.label("mpv input.conf:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.mpv_input_conf)
+                            .hint_text("~/.config/mpv/input.conf")
+                            .desired_width(360.0),
+                    );
+                });
+                ui.weak("Empty uses config-dir input.conf, config-dir mpv/input.conf, then $HOME/.config/mpv/input.conf.");
+                let mut bindings = s.hotkeys.clone();
+                let mut changes = Vec::new();
+                let mut removals = Vec::new();
+                for (key, value) in bindings.clone() {
+                    let mut key_text = key.clone();
+                    let mut value_text = value.clone();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut key_text)
+                                .desired_width(160.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut value_text)
+                                .hint_text("action or mpv: command")
+                                .desired_width(260.0),
+                        );
+                        if ui.button("Remove").clicked() {
+                            removals.push(key.clone());
+                        }
+                    });
+                    if key_text != key {
+                        removals.push(key.clone());
+                        changes.push((key_text, value_text));
+                    } else if value_text != value {
+                        changes.push((key, value_text));
+                    }
+                }
+                for (key, value) in changes {
+                    bindings.insert(key, value);
+                }
+                for key in removals {
+                    bindings.remove(&key);
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hotkey_edit_key)
+                            .hint_text("Ctrl+Shift+O")
+                            .desired_width(160.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hotkey_edit_value)
+                            .hint_text("toggle_pause")
+                            .desired_width(260.0),
+                    );
+                    if ui.button("Add").clicked() {
+                        let key = self.hotkey_edit_key.trim();
+                        let value = self.hotkey_edit_value.trim();
+                        if !key.is_empty() && !value.is_empty() {
+                            bindings.insert(key.to_string(), value.to_string());
+                            self.hotkey_edit_key.clear();
+                            self.hotkey_edit_value.clear();
+                        }
+                    }
+                });
+                s.hotkeys = bindings;
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
                         self.apply_viewport_settings(ctx);
                         self.apply_sub_settings();
                         self.theme_applied = false;
                         self.save_settings();
+                        self.reload_hotkeys();
                     }
                     if ui.button("Reset defaults").clicked() {
                         self.settings = PlayerUiSettings::default();
@@ -3037,6 +3849,7 @@ impl PlayerApp {
                         self.apply_sub_settings();
                         self.theme_applied = false;
                         self.save_settings();
+                        self.reload_hotkeys();
                     }
                 });
                 ui.label(format!(
@@ -3044,7 +3857,7 @@ impl PlayerApp {
                     PlayerUiSettings::path(&self.config_dir).display()
                 ));
                 ui.separator();
-                ui.label("shortcuts: space pause · ←/→ seek ±10s · ↑/↓ volume · m mute · f fullscreen · , . frame step · v primary lane · j next track · ctrl+m sub mode · ctrl+s stack lane · ctrl+[ ] sub delay (shift = stack) · [ ] sub size · l sub list · d video library · o episode search · y videos button");
+                ui.label("shortcuts: press ? for the full hotkey table · space pause · ←/→ seek · ↑/↓ volume · m mute · f fullscreen · , . frame step · v primary lane · j next track · ctrl+m sub mode · ctrl+s stack lane · ctrl+[ ] sub delay (shift = stack) · [ ] sub size · l sub list · d video library · o episode search · y videos button");
             });
         if let Some(id) = sub_pick {
             if let Some(mpv) = &mut self.mpv {
@@ -3082,261 +3895,10 @@ impl eframe::App for PlayerApp {
         self.handle_pause_on_subtitle_end();
 
         // Ignore shortcuts while a text field has the keyboard (search box,
-        // settings inputs).
+        // settings inputs, browser root field).
         let typing = ctx.wants_keyboard_input();
-        let (
-            space,
-            left,
-            right,
-            up,
-            down,
-            mute_key,
-            full,
-            step_fwd,
-            step_back,
-            subs_toggle,
-            sub_next,
-            list_toggle,
-            sub_bigger,
-            sub_smaller,
-            sec_toggle,
-            ctrl,
-            shift,
-            alt,
-            episode_opener,
-            back_toggle,
-            ch_next,
-            ch_prev,
-            ch_panel,
-            srs_mine,
-            reading_toggle,
-            browser_toggle,
-            f1,
-            mine_word,
-            popup_toggle,
-        ) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::M),
-                i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::Period),
-                i.key_pressed(egui::Key::Comma),
-                i.key_pressed(egui::Key::V),
-                i.key_pressed(egui::Key::J),
-                i.key_pressed(egui::Key::L),
-                i.key_pressed(egui::Key::OpenBracket),
-                i.key_pressed(egui::Key::CloseBracket),
-                i.key_pressed(egui::Key::S),
-                i.modifiers.ctrl,
-                i.modifiers.shift,
-                i.modifiers.alt,
-                i.key_pressed(egui::Key::O) && !typing,
-                i.key_pressed(egui::Key::Y) && !typing,
-                i.key_pressed(egui::Key::N),
-                i.key_pressed(egui::Key::B),
-                i.key_pressed(egui::Key::C),
-                i.key_pressed(egui::Key::A),
-                i.key_pressed(egui::Key::R),
-                i.key_pressed(egui::Key::D) && !typing,
-                i.key_pressed(egui::Key::F1),
-                i.key_pressed(egui::Key::K) && !typing,
-                i.key_pressed(egui::Key::P) && !typing,
-            )
-        });
-        let space = space && !typing;
-        let left = left && !typing;
-        let right = right && !typing;
-        let up = up && !typing;
-        let down = down && !typing;
-        let mute_key = mute_key && !typing;
-        let full = full && !typing;
-        let step_fwd = step_fwd && !typing;
-        let step_back = step_back && !typing;
-        let subs_toggle = subs_toggle && !typing;
-        let sub_next = sub_next && !typing;
-        let list_toggle = list_toggle && !typing;
-        let sub_bigger = sub_bigger && !typing && !ctrl;
-        let sub_smaller = sub_smaller && !typing && !ctrl;
-        let ch_next = ch_next && !typing;
-        let ch_prev = ch_prev && !typing;
-        let ch_panel = ch_panel && !typing;
-        let srs_mine = srs_mine && !typing;
-        let reading_toggle = reading_toggle && !typing;
-        let browser_toggle = browser_toggle && !typing;
-        let episode_opener = episode_opener && !typing && !ctrl;
-        let back_toggle = back_toggle && !typing && !ctrl;
-        let mine_word = mine_word && !typing;
-        let popup_toggle = popup_toggle && !typing;
-        // "Mine the hovered word": memento's core loop, guarded by the panel
-        // being open so it never fires mid-playback with nothing selected.
-        if mine_word && self.reading_open {
-            self.mine_selected_word();
-        }
-        if popup_toggle && self.reading_open {
-            self.popup_locked = !self.popup_locked;
-        }
-        if space {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.set_paused(!mpv.paused);
-            }
-        }
-        if left {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.seek_relative(-10.0);
-            }
-        }
-        if right {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.seek_relative(10.0);
-            }
-        }
-        if up || down {
-            if let Some(mpv) = &mut self.mpv {
-                let v = (mpv.volume + if up { 5 } else { -5 }).clamp(0, 130);
-                mpv.set_volume(v);
-                self.settings.volume = v;
-            }
-        }
-        if mute_key && !ctrl {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.set_mute(!mpv.muted());
-            }
-        }
-        if mute_key && ctrl {
-            // ctrl+m: cycle subtitle visibility modes.
-            self.cycle_sub_mode();
-        }
-        if sec_toggle && ctrl {
-            // ctrl+s: toggle the stacked secondary lane.
-            self.toggle_secondary();
-        }
-        if full && !ctrl {
-            self.settings.fullscreen = !self.settings.fullscreen;
-            self.apply_viewport_settings(ctx);
-            self.save_settings();
-        }
-        if step_fwd {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.frame_step();
-            }
-        }
-        if step_back {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.frame_back_step();
-            }
-        }
-        if subs_toggle {
-            // v: toggle the primary lane (mode-derived visibility).
-            self.toggle_primary_lane();
-        }
-        if sub_next {
-            if let Some(mpv) = &mut self.mpv {
-                mpv.cycle_sub();
-            }
-        }
-        if list_toggle {
-            self.sub_list_open = !self.sub_list_open;
-        }
-        if sub_bigger || sub_smaller {
-            // Memento's subtitle size increase/decrease.
-            let factor = if sub_bigger { 1.1 } else { 1.0 / 1.1 };
-            self.settings.sub_scale = (self.settings.sub_scale * factor).clamp(0.1, 5.0);
-            if let Some(mpv) = &mut self.mpv {
-                mpv.set_sub_scale(self.settings.sub_scale);
-            }
-        }
-        // Subtitle sync: ctrl+[ ] nudges the primary delay, ctrl+shift+[ ]
-        // the secondary lane. Plain [ ] stays subtitle size (above).
-        if ctrl && !typing {
-            if sub_smaller {
-                self.nudge_delay(shift, -0.1);
-            }
-            if sub_bigger {
-                self.nudge_delay(shift, 0.1);
-            }
-        }
-
-        if ch_next {
-            self.post_channel_command("next", &serde_json::json!({ "screen": self.screen }));
-        }
-        if ch_prev {
-            self.post_channel_command("prev", &serde_json::json!({ "screen": self.screen }));
-        }
-        if ch_panel {
-            self.channels_open = !self.channels_open;
-        }
-        if f1 {
-            // F1: whisper-subs browse panel (library/channels/live/subs).
-            self.ws_open = !self.ws_open;
-            if self.ws_open {
-                self.ws_error = None;
-            }
-        }
-        if srs_mine {
-            // a: mine the current subtitle line into Anki.
-            self.mine_current_line();
-        }
-        if reading_toggle {
-            // r: reading panel with furigana/pinyin.
-            self.reading_open = !self.reading_open;
-        }
-        if episode_opener {
-            // O opens inferred Desuarchive search. Alt+O edits title and
-            // episode. Shift+O edits title while preserving inferred episode.
-            let selected = self.browser.selected_path().map(|path| path.to_path_buf());
-            let current = PathBuf::from(&self.current_source);
-            let path = selected
-                .filter(|path| path.is_file())
-                .or_else(|| current.is_file().then_some(current));
-            if alt || shift {
-                if let Some(path) = path {
-                    let mode = if alt {
-                        super::browser::EpisodeDialogMode::Both
-                    } else {
-                        super::browser::EpisodeDialogMode::TitleOnly
-                    };
-                    self.browser.open_episode_dialog(&path, mode);
-                } else {
-                    self.browser.open_empty_episode_dialog();
-                }
-                self.open_video_browser();
-            } else if let Some((series, episode)) = path
-                .as_deref()
-                .and_then(|path| self.browser.inferred_episode(path))
-            {
-                if series.trim().is_empty() {
-                    self.browser.open_empty_episode_dialog();
-                    self.open_video_browser();
-                } else {
-                    let url = super::external::discussion_url(
-                        super::external::DiscussionService::Desuarchive,
-                        &series,
-                        episode,
-                    );
-                    if let Err(error) = super::external::open_url(&url) {
-                        tracing::warn!(error = %error, "failed to open inferred episode search");
-                    }
-                }
-            } else {
-                self.browser.open_empty_episode_dialog();
-                self.open_video_browser();
-            }
-        }
-        if back_toggle {
-            // y: Animebook-style visibility toggle for Videos back button.
-            self.back_button_visible = !self.back_button_visible;
-        }
-        if browser_toggle {
-            // d: native local-video library.
-            if self.browser_open {
-                self.close_video_browser();
-            } else {
-                self.open_video_browser();
-            }
+        if !typing {
+            self.run_hotkeys(ctx);
         }
 
         self.drain_srs();
@@ -3369,6 +3931,8 @@ impl eframe::App for PlayerApp {
             self.paint_video(ctx);
             self.paint_overlays(ctx);
             self.paint_video_context_menu(ctx);
+            self.paint_media_menu(ctx);
+            self.paint_hotkey_help(ctx);
         }
 
         let playing = self.mpv.as_ref().map(|m| m.playing).unwrap_or(false);

@@ -98,6 +98,25 @@ pub struct SubTrackInfo {
     pub external_filename: Option<String>,
 }
 
+/// One audio or video track of the current file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub kind: String,
+    pub lang: String,
+    pub title: String,
+    pub selected: bool,
+    pub codec: String,
+}
+
+/// One chapter of the current file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    pub index: usize,
+    pub title: String,
+    pub seconds: f64,
+}
+
 impl SubTrackInfo {
     /// Compact label for pickers, e.g. "en — English [CC]".
     pub fn label(&self) -> String {
@@ -155,6 +174,45 @@ fn clamp_delay(seconds: f64) -> f64 {
         -crate::core::subtitles::MAX_SUB_DELAY,
         crate::core::subtitles::MAX_SUB_DELAY,
     )
+}
+
+/// Split an mpv input.conf command into command + arguments. `set`,
+/// `seek`, and `script-message-to` use the same tokenizer rules as mpv:
+/// whitespace separates tokens and double quotes preserve spaces.
+fn split_mpv_command(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in line.trim().chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' => {
+                quoted = !quoted;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// Allocate the RGBA target mpv renders into plus the framebuffer object
@@ -490,6 +548,72 @@ impl MpvVideo {
         }
     }
 
+    /// Read a numeric mpv property.
+    pub fn number_property(&mut self, name: &str) -> Option<f64> {
+        self.mpv.get_property::<f64>(name).ok()
+    }
+
+    /// Read a string mpv property.
+    pub fn string_property(&mut self, name: &str) -> Option<String> {
+        self.mpv.get_property::<String>(name).ok()
+    }
+
+    /// Set a numeric mpv property. Values are clamped by mpv itself.
+    pub fn set_number_property(&mut self, name: &str, value: f64) {
+        if let Err(e) = self.mpv.set_property(name, value) {
+            tracing::warn!(error = %e, name, value, "mpv set numeric property failed");
+        }
+    }
+
+    /// Set a string mpv property.
+    pub fn set_string_property(&mut self, name: &str, value: &str) {
+        if let Err(e) = self.mpv.set_property(name, value.to_string()) {
+            tracing::warn!(error = %e, name, "mpv set string property failed");
+        }
+    }
+
+    /// Add `delta` to a numeric mpv property. Missing properties are ignored.
+    pub fn add_number_property(&mut self, name: &str, delta: f64) {
+        let current = self.number_property(name).unwrap_or(0.0);
+        self.set_number_property(name, current + delta);
+    }
+
+    /// Cycle a multi-valued mpv property between `values`.
+    pub fn cycle_string_values(&mut self, name: &str, values: &[&str]) {
+        if values.is_empty() {
+            return;
+        }
+        let current = self.string_property(name);
+        let next = match current.as_deref() {
+            Some(current) => values
+                .iter()
+                .position(|value| value == &current)
+                .map(|i| values[(i + 1) % values.len()])
+                .unwrap_or(values[0]),
+            None => values[0],
+        };
+        self.set_string_property(name, next);
+    }
+
+    /// Run one mpv input.conf command line (for example `seek 10 exact`).
+    pub fn command_line(&mut self, line: &str) {
+        let mut tokens = split_mpv_command(line);
+        // `no-osd` is an input.conf command prefix, not an mpv command.
+        if tokens.first().map(String::as_str) == Some("no-osd") {
+            tokens.remove(0);
+        }
+        let Some(name) = tokens.first().cloned() else {
+            return;
+        };
+        if name == "ignore" {
+            return;
+        }
+        let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+        if let Err(e) = self.mpv.command(&name, &args) {
+            tracing::warn!(error = %e, command = %line, "mpv input command failed");
+        }
+    }
+
     /// Add an external subtitle file/URL and select it. Only valid while a
     /// file is loaded.
     pub fn sub_add(&mut self, path: &str) {
@@ -590,6 +714,87 @@ impl MpvVideo {
         if let Err(e) = self.mpv.command("cycle", &["sid"]) {
             tracing::warn!(error = %e, "mpv cycle sid failed");
         }
+    }
+
+    /// Audio and video tracks of the current file (empty before one loads).
+    pub fn tracks(&mut self) -> Vec<TrackInfo> {
+        let count = match self.mpv.get_property::<i64>("track-list/count") {
+            Ok(count) => count,
+            Err(_) => return Vec::new(),
+        };
+        let mut tracks = Vec::new();
+        for index in 0..count {
+            let track = format!("track-list/{index}");
+            let Ok(kind) = self.mpv.get_property::<String>(&format!("{track}/type")) else {
+                continue;
+            };
+            if kind != "audio" && kind != "video" {
+                continue;
+            }
+            tracks.push(TrackInfo {
+                id: self
+                    .mpv
+                    .get_property::<i64>(&format!("{track}/id"))
+                    .unwrap_or(0),
+                kind,
+                lang: self
+                    .mpv
+                    .get_property::<String>(&format!("{track}/lang"))
+                    .unwrap_or_default(),
+                title: self
+                    .mpv
+                    .get_property::<String>(&format!("{track}/title"))
+                    .unwrap_or_default(),
+                selected: self
+                    .mpv
+                    .get_property::<bool>(&format!("{track}/selected"))
+                    .unwrap_or(false),
+                codec: self
+                    .mpv
+                    .get_property::<String>(&format!("{track}/codec"))
+                    .unwrap_or_default(),
+            });
+        }
+        tracks
+    }
+
+    /// Select an audio or video track by its current track id.
+    pub fn select_track(&mut self, kind: &str, id: i64) {
+        let property = if kind == "video" { "vid" } else { "aid" };
+        if let Err(e) = self.mpv.set_property(property, id) {
+            tracing::warn!(error = %e, property, id, "mpv track selection failed");
+        }
+    }
+
+    /// Chapter list with positions in seconds.
+    pub fn chapters(&mut self) -> Vec<ChapterInfo> {
+        let count = match self.mpv.get_property::<i64>("chapter-list/count") {
+            Ok(count) => count,
+            Err(_) => return Vec::new(),
+        };
+        let mut chapters = Vec::new();
+        for index in 0..count {
+            let path = format!("chapter-list/{index}");
+            chapters.push(ChapterInfo {
+                index: index as usize,
+                title: self
+                    .mpv
+                    .get_property::<String>(&format!("{path}/title"))
+                    .unwrap_or_else(|_| format!("Chapter {}", index + 1)),
+                seconds: self
+                    .mpv
+                    .get_property::<f64>(&format!("{path}/time"))
+                    .unwrap_or(0.0),
+            });
+        }
+        chapters
+    }
+
+    /// Current audio output device name.
+    pub fn audio_device(&mut self) -> String {
+        self.mpv
+            .get_property::<String>("audio-device")
+            .unwrap_or_default()
     }
 
     /// Show or hide subtitles.
@@ -764,7 +969,12 @@ impl MpvVideo {
                     self.playing = false;
                     events.push(PlayerEvent::Failed);
                 }
-                Some(Ok(Event::LogMessage { prefix, level, text, .. })) => {
+                Some(Ok(Event::LogMessage {
+                    prefix,
+                    level,
+                    text,
+                    ..
+                })) => {
                     // mpv's own diagnostics — yt-dlp failures, codec and
                     // network errors. Keep their severity so a "loading
                     // failed" is accompanied by the actual reason.
@@ -826,7 +1036,10 @@ impl MpvVideo {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
                 let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
                 if status != glow::FRAMEBUFFER_COMPLETE {
-                    tracing::error!(?status, "video FBO incomplete before render - staying black");
+                    tracing::error!(
+                        ?status,
+                        "video FBO incomplete before render - staying black"
+                    );
                 }
             }
             // FlipY must be false: egui samples this texture with its UV
@@ -1017,5 +1230,4 @@ mod video_state_tests {
         };
         assert!(missing_video_decode(&half));
     }
-
 }

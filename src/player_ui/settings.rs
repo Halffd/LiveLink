@@ -4,6 +4,8 @@
 //! still read when no TOML file exists. Every field has a default, and a
 //! missing or corrupt file yields defaults.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -125,6 +127,15 @@ pub struct PlayerUiSettings {
     /// MyAnimeList OAuth bearer token used for list writes.
     #[serde(default)]
     pub mal_token: String,
+    /// Hotkey overrides. Keys are `Ctrl+Shift+O`-style strings; values are
+    /// hotkey action names (`toggle_pause`, `seek_forward_5`, ...) or raw mpv
+    /// commands (`mpv: add sub-delay +0.1`). `ignore` unbinds a key.
+    #[serde(default)]
+    pub hotkeys: BTreeMap<String, String>,
+    /// Optional mpv `input.conf` path. Empty checks `<config-dir>/input.conf`,
+    /// `<config-dir>/mpv/input.conf`, then `$HOME/.config/mpv/input.conf`.
+    #[serde(default)]
+    pub mpv_input_conf: String,
 }
 
 impl Default for PlayerUiSettings {
@@ -175,6 +186,8 @@ impl Default for PlayerUiSettings {
             anilist_token: String::new(),
             mal_client_id: String::new(),
             mal_token: String::new(),
+            hotkeys: BTreeMap::new(),
+            mpv_input_conf: String::new(),
         }
     }
 }
@@ -344,7 +357,8 @@ mod tests {
 
     #[test]
     fn missing_file_yields_default() {
-        let dir = std::env::temp_dir().join(format!("player-ui-test-missing-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("player-ui-test-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let s = PlayerUiSettings::load(&dir);
@@ -353,7 +367,8 @@ mod tests {
 
     #[test]
     fn roundtrips_through_toml() {
-        let dir = std::env::temp_dir().join(format!("player-ui-test-roundtrip-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("player-ui-test-roundtrip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let s = PlayerUiSettings {
@@ -373,7 +388,8 @@ mod tests {
 
     #[test]
     fn loads_legacy_json() {
-        let dir = std::env::temp_dir().join(format!("player-ui-test-legacy-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("player-ui-test-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -388,7 +404,8 @@ mod tests {
 
     #[test]
     fn corrupt_file_yields_default() {
-        let dir = std::env::temp_dir().join(format!("player-ui-test-corrupt-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("player-ui-test-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(PlayerUiSettings::path(&dir), "{ not toml").unwrap();

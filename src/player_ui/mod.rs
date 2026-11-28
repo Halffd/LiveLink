@@ -7,6 +7,7 @@ pub mod app;
 pub mod browser;
 pub mod control;
 pub mod external;
+pub mod hotkeys;
 pub mod library;
 pub mod reading;
 pub mod sources;
