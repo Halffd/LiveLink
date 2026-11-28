@@ -332,6 +332,7 @@ pub enum AppAction {
     ToggleDeinterlace,
 
     CycleAutoPauseMode,
+    SkipAutoPause,
     CycleAudioTrack,
     CycleSubtitleOrder,
 
@@ -463,6 +464,7 @@ impl AppAction {
             CycleVideoAspect => "cycle_video_aspect",
             ToggleDeinterlace => "toggle_deinterlace",
             CycleAutoPauseMode => "cycle_auto_pause_mode",
+            SkipAutoPause => "skip_auto_pause",
             CycleAudioTrack => "cycle_audio_track",
             CycleSubtitleOrder => "cycle_subtitle_order",
             QuitWithWatchLater => "quit_watch_later",
@@ -587,6 +589,7 @@ impl AppAction {
             "cycle_video_aspect" => CycleVideoAspect,
             "toggle_deinterlace" => ToggleDeinterlace,
             "cycle_auto_pause_mode" => CycleAutoPauseMode,
+            "skip_auto_pause" => SkipAutoPause,
             "cycle_audio_track" | "cycle_audio" => CycleAudioTrack,
             "cycle_subtitle_order" => CycleSubtitleOrder,
             "quit_watch_later" | "quit" => QuitWithWatchLater,
@@ -746,6 +749,8 @@ fn default_bindings() -> Vec<(Hotkey, AppAction)> {
         (Hotkey::new(egui::Key::D).alt(), NextSubtitle),
         (Hotkey::new(egui::Key::D), ToggleBrowser),
         (Hotkey::new(egui::Key::P), CycleAutoPauseMode),
+        (Hotkey::new(egui::Key::Backslash), SkipAutoPause),
+        (Hotkey::new(egui::Key::Pipe), SkipAutoPause),
         (Hotkey::new(egui::Key::J), CycleSubtitleOrder),
         (Hotkey::new(egui::Key::K), OpenSubtitleSelection),
         (Hotkey::new(egui::Key::Questionmark), ToggleHotkeyHelp),

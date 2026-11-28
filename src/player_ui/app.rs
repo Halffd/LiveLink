@@ -269,6 +269,8 @@ pub struct PlayerApp {
     tracked_secondary_sid: i64,
     /// Set after pausing for the current subtitle (reset when it changes).
     paused_for_subtitle: bool,
+    /// Skip the next auto-pause at end of subtitle line.
+    skip_auto_pause: bool,
     /// Index of the primary subtitle line active at the last frame.
     last_sub_index: Option<usize>,
     /// Ephemeral secondary-lane toggle flag (ToggleSecondary mode).
@@ -499,6 +501,7 @@ impl PlayerApp {
             tracked_primary_sid: -1,
             tracked_secondary_sid: -1,
             paused_for_subtitle: false,
+            skip_auto_pause: false,
             last_sub_index: None,
             secondary_on: false,
             delay_primary_ephemeral: None,
@@ -753,7 +756,7 @@ impl PlayerApp {
     /// subtitle line reaches its end (within PAUSE_DELTA). No-op without a
     /// parsed track (e.g. embedded youtube subs).
     fn handle_pause_on_subtitle_end(&mut self) {
-        if !self.settings.sub_pause_end || self.paused_for_subtitle {
+        if !self.settings.sub_pause_end || self.paused_for_subtitle || self.skip_auto_pause {
             return;
         }
         let playing = self.mpv.as_ref().map(|m| m.playing).unwrap_or(false);
@@ -774,6 +777,7 @@ impl PlayerApp {
             // New subtitle: allow pausing at its end again.
             self.last_sub_index = self.current_line_index();
             self.paused_for_subtitle = false;
+            self.skip_auto_pause = false;
             return;
         }
         let time_to_end = line.end - t;
@@ -2507,6 +2511,23 @@ impl PlayerApp {
                     ),
                     Instant::now(),
                 ));
+            }
+            SkipAutoPause => {
+                if !self.settings.sub_pause_end {
+                    self.srs_status = Some(("auto-pause disabled".to_string(), Instant::now()));
+                    return;
+                }
+                let playing = self
+                    .mpv
+                    .as_ref()
+                    .map(|mpv| mpv.playing && !mpv.paused)
+                    .unwrap_or(false);
+                if playing {
+                    self.skip_auto_pause = true;
+                    self.srs_status = Some(("skip next auto-pause".to_string(), Instant::now()));
+                } else if let Some(mpv) = &mut self.mpv {
+                    mpv.set_paused(false);
+                }
             }
             CycleAudioTrack => {
                 if let Some(mpv) = &mut self.mpv {

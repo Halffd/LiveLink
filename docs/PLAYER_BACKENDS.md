@@ -161,6 +161,7 @@ unbinds. `input.conf` key names are case-sensitive: an unmodified uppercase key
 | `Left`, `Right` | seek ∓1s |
 | `Ctrl+Left`, `Ctrl+Right` | seek ∓15s |
 | `P` | cycle auto-pause mode |
+| `\`, `\|` | skip next auto-pause |
 | `J` | cycle subtitle order |
 | `K` | open subtitle selection/list |
 | `.` | frame step |
@@ -211,6 +212,10 @@ LiveLink keys kept alongside them:
 | `F1` | toggle WhisperSubs panel |
 | `R` | toggle reading panel |
 | `A` | mine current line/selected word (reading panel) |
+
+Known limitation: Animebook's `Delete`/`U` caption deletion/undo is not ported.
+libmpv exposes `sub-remove` for whole tracks, not cue editing; implementing cue
+editing would require rewriting and reloading the current subtitle track.
 
 #### mpv `input.conf` commands
 
