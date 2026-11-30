@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="LiveLink">
+  <defs>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f8cc9"/>
+      <stop offset="1" stop-color="#4caf7d"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="#0d0f13"/>
+  <rect x="74" y="96" width="364" height="228" rx="34" fill="url(#screen)"/>
+  <path d="M148 328h216" stroke="#e6e9ef" stroke-width="26" stroke-linecap="round"/>
+  <path d="M186 376h140" stroke="#8b93a5" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="364" cy="210" r="34" fill="#0d0f13" opacity="0.78"/>
+  <path d="M348 190l52 20-52 20z" fill="#e6e9ef"/>
+</svg>

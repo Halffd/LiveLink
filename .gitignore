@@ -29,6 +29,9 @@ data/
 *.jpg
 *.png
 *.gif
+# PWA launcher icons are app assets, not media: they must be tracked.
+!assets/ui/icon-192.png
+!assets/ui/icon-512.png
 *.mp4
 *.mp3
 *.wav

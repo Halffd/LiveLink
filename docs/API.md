@@ -630,3 +630,21 @@ curl -X POST http://localhost:3001/screen/toggle \
   -H "Content-Type: application/json" \
   -d '{"screen": 1}'
 ```
+## Mobile Web Remote Assets
+
+The first Android milestone serves the existing phone-first remote as an
+installable web app.
+
+```
+GET /manifest.webmanifest
+GET /icon.svg
+GET /icon-192.png
+GET /icon-512.png
+GET /service-worker.js
+```
+
+`POST` actions for the remote are unchanged; they are the same API endpoints
+listed above.
+
+See [MOBILE.md](MOBILE.md) for setup, LAN access, install constraints, and
+what this milestone intentionally does not do.

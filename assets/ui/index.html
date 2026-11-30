@@ -2,7 +2,29 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <!-- The phone-first installable surface: one manifest, one icon, no
+         second front end and no build step. The install rules remain
+         Android's (secure origin); the page itself works over plain LAN. -->
+    <meta name="theme-color" content="#0d0f13" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <!-- Android Chrome inflates font size on some layouts; the page is
+         fluid and wide-column by design, so the auto-adjustment only breaks
+         it. Suppressed explicitly rather than relying on `text-size-adjust`. -->
+    <style>
+      html {
+        -webkit-text-size-adjust: 100%;
+        text-size-adjust: 100%;
+        /* Pull-to-refresh and rubber-band scrolling fight the page's own
+           4s poll; the browser gesture must not scroll the app away. */
+        overscroll-behavior-y: none;
+      }
+    </style>
     <title>LiveLink</title>
     <style>
       :root {
@@ -24,12 +46,17 @@
         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
         background: var(--bg);
         color: var(--text);
+        /* `viewport-fit=cover` lets the page run under the notch and the
+           navigation bar; these insets pull the content back out. */
+        padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom)
+          env(safe-area-inset-left);
       }
       header {
         display: flex;
         align-items: baseline;
         gap: 10px;
         padding: 14px 20px;
+        padding-top: calc(14px + env(safe-area-inset-top));
         border-bottom: 1px solid var(--border);
         position: sticky;
         top: 0;
@@ -91,20 +118,29 @@
       .actions { display: flex; flex-wrap: wrap; gap: 6px; }
       button {
         font: inherit;
-        font-size: 12px;
-        padding: 5px 11px;
+        font-size: 13px;
+        /* A ~26px control is unusable on a phone; Android's accessibility
+           floor is 48dp, kept here as min-height/min-width so a short label
+           ("Prev") still has a tappable area. */
+        min-height: 44px;
+        min-width: 44px;
+        padding: 5px 13px;
         border-radius: 6px;
         border: 1px solid var(--border);
         background: var(--panel-2);
         color: var(--text);
         cursor: pointer;
+        /* A 300ms tap delay is gone in modern engines, but double-tap zoom is
+           not; removing it keeps rapid actions from zooming the page. */
+        touch-action: manipulation;
       }
       button:hover { border-color: var(--accent); }
       button:disabled { opacity: 0.45; cursor: not-allowed; }
       select {
         font: inherit;
-        font-size: 12px;
-        padding: 5px 8px;
+        font-size: 13px;
+        min-height: 44px;
+        padding: 5px 10px;
         border-radius: 6px;
         background: var(--panel-2);
         color: var(--text);
@@ -120,7 +156,9 @@
       }
       td { padding: 6px 8px; border-bottom: 1px solid #1b2130; vertical-align: middle; }
       td.muted, .muted { color: var(--muted); }
-      .ellipsis { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      /* A fixed 420px is wider than a phone; a percentage of the card keeps
+         the ellipsis without forcing the page to scroll sideways. */
+      .ellipsis { max-width: 42vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #toast {
         position: fixed;
         left: 50%;
@@ -139,6 +177,41 @@
       #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
       #toast.err { border-color: var(--err); }
       a { color: var(--accent); }
+      /* Duplicate of the platform, shown only when the platform column is
+         hidden. Empty on desktop, so it never renders twice. */
+      [data-platform-tag] { display: none; }
+      /* Phones: one column, tighter gutters, and a table that gives the
+         platform cell's width to the title. */
+      @media (max-width: 560px) {
+        main { padding: 12px 12px 28px; }
+        header { padding-left: 12px; padding-right: 12px; gap: 8px; }
+        header h1 { font-size: 13px; }
+        .grid { grid-template-columns: 1fr; gap: 10px; }
+        .card { padding: 12px; }
+        .ellipsis { max-width: 60vw; }
+        .actions button { flex: 1 1 auto; }
+        /* The table is built in JS as <channel, platform, title, play>.
+           On a phone the platform column costs the title most of its width,
+           so it is hidden here and re-attached to the channel cell as a
+           muted suffix by the script, which knows which platform each row
+           came from. */
+        [data-platform],
+        thead th:nth-child(2) { display: none; }
+        [data-platform-tag] {
+          display: inline;
+          margin-left: 6px;
+          font-size: 11px;
+          color: var(--muted);
+        }
+        #toast {
+          left: 12px;
+          right: 12px;
+          bottom: calc(12px + env(safe-area-inset-bottom));
+          transform: translateY(20px);
+          max-width: none;
+        }
+        #toast.show { transform: translateY(0); }
+      }
     </style>
     </head>
   <body>

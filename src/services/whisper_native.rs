@@ -19,6 +19,7 @@
 
 pub mod capture;
 pub mod engine;
+pub mod native_capture;
 
 use std::path::{Path, PathBuf};
 
@@ -43,11 +44,10 @@ pub fn audio_dir(config: &TranscriptConfig, config_dir: &str) -> PathBuf {
 /// Both the player and the transcription worker compute this path from the
 /// same config dir, which is why they agree without any handshake.
 pub fn record_for_screen(config_dir: &std::path::Path, screen: u32) -> Option<String> {
-    let config = crate::config::ConfigLoader::with_base_path(
-        config_dir.to_str().unwrap_or("config"),
-    )
-    .load()
-    .transcript;
+    let config =
+        crate::config::ConfigLoader::with_base_path(config_dir.to_str().unwrap_or("config"))
+            .load()
+            .transcript;
     // Only when the native backend is actually in use: a server-backend
     // config that happens to name `record` as its capture must not make the
     // player dump audio it will never read.
@@ -59,7 +59,11 @@ pub fn record_for_screen(config_dir: &std::path::Path, screen: u32) -> Option<St
     } else {
         PathBuf::from(&config.audio_dir)
     };
-    Some(self::capture::record_target(&dir, screen).to_string_lossy().to_string())
+    Some(
+        self::capture::record_target(&dir, screen)
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 /// Per-stream cache path. Same digest and file name as the server backend's

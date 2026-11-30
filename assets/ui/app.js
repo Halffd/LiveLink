@@ -4,6 +4,15 @@
 // through `api()` to the endpoints this same server already serves, so the
 // page cannot promise a behaviour the API does not implement.
 
+// Android installable remote: register the shell worker. It never intercepts
+// LiveLink status/queue/channel/stream reads, so this cannot turn the remote
+// into a stale cached dashboard.
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/service-worker.js').catch(() => {});
+  });
+}
+
 const REFRESH_MS = 4000;
 
 const el = (id) => document.getElementById(id);
@@ -189,7 +198,7 @@ async function loadStreams() {
   for (const [platform, items] of Object.entries(byPlatform || {})) {
     for (const item of items.slice(0, 40)) {
       const row = document.createElement('tr');
-      row.innerHTML = `<td class="ellipsis">${escapeHtml(item.channel || '—')}</td><td class="muted">${escapeHtml(platform)}</td><td class="ellipsis">${escapeHtml(title(item))}</td>`;
+      row.innerHTML = `<td class="ellipsis">${escapeHtml(item.channel || '—')}<span class="platform-tag" data-platform-tag>${escapeHtml(platform)}</span></td><td class="muted" data-platform>${escapeHtml(platform)}</td><td class="ellipsis">${escapeHtml(title(item))}</td>`;
       const cell = document.createElement('td');
       const play = document.createElement('button');
       play.textContent = 'play';
@@ -236,5 +245,26 @@ el('refresh').addEventListener('click', () => {
 
 (async function start() {
   await Promise.allSettled([loadScreens(), loadStreams()]);
-  setInterval(loadScreens, REFRESH_MS);
+
+  // Poll only while the page is actually visible. On a phone the tab is
+  // backgrounded constantly, and a 4s timer that keeps firing drains the
+  // battery for data nobody is looking at — so it is stopped, and a fresh
+  // load is done on the way back instead of showing stale state.
+  let timer = null;
+  const poll = () => {
+    clearInterval(timer);
+    if (document.visibilityState === 'visible') {
+      timer = setInterval(() => {
+        if (document.visibilityState === 'visible') loadScreens();
+      }, REFRESH_MS);
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      loadScreens().finally(poll);
+    } else {
+      clearInterval(timer);
+    }
+  });
+  poll();
 })();

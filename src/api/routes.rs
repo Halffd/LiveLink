@@ -613,6 +613,51 @@ async fn ui_app_js() -> Response {
     .into_response()
 }
 
+/// The Android home-screen manifest.
+async fn ui_manifest() -> Response {
+  (
+    [(header::CONTENT_TYPE, "application/manifest+json; charset=utf-8")],
+    crate::api::assets::MANIFEST_JSON,
+  )
+    .into_response()
+}
+
+/// The phone home-screen icon referenced by the manifest.
+async fn ui_icon() -> Response {
+  (
+    [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+    crate::api::assets::ICON_SVG,
+  )
+    .into_response()
+}
+
+/// Android launcher icon, 192px.
+async fn ui_icon_192() -> Response {
+  (
+    [(header::CONTENT_TYPE, "image/png")],
+    crate::api::assets::ICON_192_PNG,
+  )
+    .into_response()
+}
+
+/// Android launcher icon, 512px.
+async fn ui_icon_512() -> Response {
+  (
+    [(header::CONTENT_TYPE, "image/png")],
+    crate::api::assets::ICON_512_PNG,
+  )
+    .into_response()
+}
+
+/// The remote's service worker.
+async fn ui_service_worker() -> Response {
+  (
+    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+    crate::api::assets::SERVICE_WORKER_JS,
+  )
+    .into_response()
+}
+
 pub fn create_router(
     orchestrator: Arc<Orchestrator>,
     transcribe_trigger: Option<tokio::sync::mpsc::UnboundedSender<(u32, String)>>,
@@ -623,6 +668,11 @@ pub fn create_router(
     // The web front end, served by the same server as the API it drives.
     .route("/", get(ui_index))
     .route("/app.js", get(ui_app_js))
+    .route("/manifest.webmanifest", get(ui_manifest))
+    .route("/icon.svg", get(ui_icon))
+    .route("/icon-192.png", get(ui_icon_192))
+    .route("/icon-512.png", get(ui_icon_512))
+    .route("/service-worker.js", get(ui_service_worker))
     .route("/index.html", get(ui_index))
     .route("/status", get(get_status))
     .route("/streams", get(get_streams))

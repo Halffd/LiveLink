@@ -4,11 +4,11 @@
 //! The producers fail differently and are not interchangeable, but the
 //! transcription engine does not know which one ran:
 //!
-//! - `MicrophoneCapture` — record an input device with `parecord`.
-//! - `PipeWireMonitorCapture` — record a PipeWire/PulseAudio monitor source
-//!   with `parecord` (what used to be called `pa`).
-//! - `ApplicationCapture` — record a specific PipeWire application node with
-//!   `pw-record`.
+//! - `MicrophoneCapture` — capture an input device through `cpal`.
+//! - `PipeWireMonitorCapture` — capture the desktop output monitor through
+//!   `cpal`.
+//! - `ApplicationCapture` — capture one named audio node/device through
+//!   `cpal`.
 //! - `FileCapture` — read a WAV/media file, optionally after a resolver pull
 //!   (what used to be called `download` or `record`).
 //!
@@ -18,13 +18,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tracing::debug;
 
 use crate::config::TranscriptConfig;
+use crate::services::whisper_native::native_capture;
 
 /// The mpv flag(s) that make a player dump its audio to `out`.
 ///
@@ -246,68 +245,22 @@ impl AudioProducer for MicrophoneCapture {
     }
 
     fn capture(&self) -> Result<Vec<f32>, CaptureError> {
-        let host = cpal::default_host();
-        let device = find_cpal_input_device(&host, &self.device).ok_or_else(|| {
-            CaptureError::Failed(format!("no cpal input device named '{}'", self.device))
-        })?;
-        let supported = device
-            .default_input_config()
-            .map_err(|error| CaptureError::Failed(format!("cpal input config: {error}")))?;
-        let stream_config = supported.config();
-        let (samples_tx, samples_rx) = sync_channel::<Vec<f32>>(8);
-
-        let stream = device
-            .build_input_stream_raw(
-                &stream_config,
-                supported.sample_format(),
-                move |data, _| {
-                    let _ = samples_tx
-                        .try_send(decode_sample_bytes(data.bytes(), data.sample_format()));
-                },
-                |error| tracing::warn!(error = %error, "cpal input stream error"),
-                None,
-            )
-            .map_err(|error| CaptureError::Failed(format!("cpal input stream: {error}")))?;
-        stream
-            .play()
-            .map_err(|error| CaptureError::Failed(format!("cpal play: {error}")))?;
-
-        let window = microphone_window();
-        let deadline = Instant::now() + window;
-        let mut samples = Vec::new();
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match samples_rx.recv_timeout(deadline - now) {
-                Ok(chunk) => samples.extend(chunk),
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        drop(stream);
-
-        if samples.is_empty() {
-            return Err(CaptureError::Failed(format!(
-                "cpal produced no samples for device '{}' (may be unsupported or the device may be muted)",
-                self.device
-            )));
-        }
-        resample_mono(&samples, supported.sample_rate().0, supported.channels())
+        let samples =
+            native_capture::capture_input(&self.device, native_capture::local_capture_seconds())?;
+        let rate_channels = native_capture::stream_info(&self.device)?;
+        resample_mono(&samples, rate_channels.0, rate_channels.1)
     }
 }
 
-/// Record a PulseAudio/PipeWire monitor source: what the speakers emit.
+/// Capture the desktop audio output through a monitor device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeWireMonitorCapture {
-    target: PathBuf,
     device: String,
 }
 
 impl PipeWireMonitorCapture {
-    pub fn new(target: PathBuf, device: String) -> Self {
-        Self { target, device }
+    pub fn new(device: String) -> Self {
+        Self { device }
     }
 }
 
@@ -317,23 +270,24 @@ impl AudioProducer for PipeWireMonitorCapture {
     }
 
     fn capture(&self) -> Result<Vec<f32>, CaptureError> {
-        run_pull(&parecord_command(&self.target, &self.device))?;
-        read_audio(&self.target)
+        let samples =
+            native_capture::capture_input(&self.device, native_capture::local_capture_seconds())?;
+        let rate_channels = native_capture::stream_info(&self.device)?;
+        resample_mono(&samples, rate_channels.0, rate_channels.1)
     }
 }
 
-/// Record a specific PipeWire application node. The node id is an operator
+/// Capture one named application node/device. The node id is an operator
 /// decision (`LIVELINK_APP_AUDIO_NODE`), because guessing an application's
-/// sink/source node silently records the wrong app.
+/// audio node silently records the wrong source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationCapture {
-    target: PathBuf,
     node: String,
 }
 
 impl ApplicationCapture {
-    pub fn new(target: PathBuf, node: String) -> Self {
-        Self { target, node }
+    pub fn new(node: String) -> Self {
+        Self { node }
     }
 
     /// The application node this capture will use, from
@@ -352,8 +306,10 @@ impl AudioProducer for ApplicationCapture {
     }
 
     fn capture(&self) -> Result<Vec<f32>, CaptureError> {
-        run_pull(&pw_record_command(&self.target, &self.node))?;
-        read_audio(&self.target)
+        let samples =
+            native_capture::capture_input(&self.node, native_capture::local_capture_seconds())?;
+        let rate_channels = native_capture::stream_info(&self.node)?;
+        resample_mono(&samples, rate_channels.0, rate_channels.1)
     }
 }
 
@@ -425,15 +381,11 @@ impl AudioCapture {
                 Self::Microphone(MicrophoneCapture::new(MicrophoneCapture::default_device()))
             }
             "pipewire" | "pipewire-monitor" | "pa" | "pa-monitor" | "monitor" => {
-                Self::PipeWireMonitor(PipeWireMonitorCapture::new(
-                    root.join(format!("pipewire-monitor-{screen}.wav")),
-                    monitor_source(),
-                ))
+                Self::PipeWireMonitor(PipeWireMonitorCapture::new(monitor_source()))
             }
-            "application" | "app" => Self::Application(ApplicationCapture::new(
-                root.join(format!("application-{screen}.wav")),
-                ApplicationCapture::default_node(),
-            )),
+            "application" | "app" => {
+                Self::Application(ApplicationCapture::new(ApplicationCapture::default_node()))
+            }
             "record" => Self::File(FileCapture::new(record_target(&root, screen))),
             "file" => Self::File(FileCapture::new(PathBuf::from(url))),
             "download" | "pull" | _ => {
@@ -500,107 +452,6 @@ impl std::fmt::Debug for CaptureError {
 }
 
 impl std::error::Error for CaptureError {}
-
-/// How long microphone capture records before returning to the transcription
-/// pipeline. The audio producers are chunk-source boundaries, not a live audio
-/// stream: the engine consumes one finite sample buffer.
-fn microphone_window() -> Duration {
-    std::env::var("LIVELINK_MICROPHONE_SECONDS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(10))
-}
-
-/// Find a cpal input device. `default` selects the host's default input;
-/// otherwise substring matching keeps device selection usable without
-/// remembering a backend's exact device label.
-fn find_cpal_input_device(host: &cpal::Host, requested: &str) -> Option<cpal::Device> {
-    if requested.trim().is_empty() || requested.trim().eq_ignore_ascii_case("default") {
-        return host.default_input_device();
-    }
-    let wanted = requested.trim().to_lowercase();
-    host.input_devices().ok()?.find(|device| {
-        device
-            .name()
-            .map(|name| {
-                let name = name.to_lowercase();
-                name == wanted || name.contains(&wanted)
-            })
-            .unwrap_or(false)
-    })
-}
-
-/// Decode interleaved cpal bytes into f32 samples. Channels are left
-/// interleaved; `resample_mono` mixes them afterward.
-fn decode_sample_bytes(bytes: &[u8], format: cpal::SampleFormat) -> Vec<f32> {
-    match format {
-        cpal::SampleFormat::F32 => bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect(),
-        cpal::SampleFormat::F64 => bytes
-            .chunks_exact(8)
-            .map(|chunk| {
-                f64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]) as f32
-            })
-            .collect(),
-        cpal::SampleFormat::I8 => bytes
-            .iter()
-            .map(|value| *value as i8 as f32 / 128.0)
-            .collect(),
-        cpal::SampleFormat::U8 => bytes
-            .iter()
-            .map(|value| (f32::from(*value) - 128.0) / 128.0)
-            .collect(),
-        cpal::SampleFormat::I16 => bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32_768.0)
-            .collect(),
-        cpal::SampleFormat::U16 => bytes
-            .chunks_exact(2)
-            .map(|chunk| (f32::from(u16::from_le_bytes([chunk[0], chunk[1]])) - 32768.0) / 32768.0)
-            .collect(),
-        cpal::SampleFormat::I32 => bytes
-            .chunks_exact(4)
-            .map(|chunk| {
-                i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32
-                    / 2_147_483_648.0
-            })
-            .collect(),
-        cpal::SampleFormat::U32 => bytes
-            .chunks_exact(4)
-            .map(|chunk| {
-                let value = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                ((value as f64 - 2_147_483_648.0) / 2_147_483_648.0) as f32
-            })
-            .collect(),
-        cpal::SampleFormat::I64 => bytes
-            .chunks_exact(8)
-            .map(|chunk| {
-                let value = i64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                value as f32 / 9_223_372_036_854_775_808.0
-            })
-            .collect(),
-        cpal::SampleFormat::U64 => bytes
-            .chunks_exact(8)
-            .map(|chunk| {
-                let value = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                (value as f64 - 9_223_372_036_854_775_808.0) as f32 / 9_223_372_036_854_775_808.0
-            })
-            .collect(),
-        // cpal keeps room for new sample formats; unsupported ones must be
-        // reported as no samples instead of guessed at.
-        _ => Vec::new(),
-    }
-}
 
 /// The monitor source to record for the `pa` capture.
 ///
@@ -960,21 +811,6 @@ mod tests {
         assert_eq!(command.program, "parecord");
         assert!(command.args.iter().any(|a| a == "--device"));
         assert!(command.args.iter().any(|a| a.contains("wav")));
-    }
-
-    #[test]
-    fn cpal_sample_formats_decode_to_normalized_f32() {
-        let f32_samples = decode_sample_bytes(&0.5f32.to_le_bytes(), cpal::SampleFormat::F32);
-        assert_eq!(f32_samples, vec![0.5]);
-
-        let i16_samples = decode_sample_bytes(&i16::MAX.to_le_bytes(), cpal::SampleFormat::I16);
-        assert!(i16_samples.iter().all(|sample| (sample - 1.0).abs() < 1e-3));
-
-        let u16_samples = decode_sample_bytes(&32768u16.to_le_bytes(), cpal::SampleFormat::U16);
-        assert!(u16_samples.iter().all(|sample| sample.abs() < 1e-3));
-
-        let i8_samples = decode_sample_bytes(&[i8::MIN as u8], cpal::SampleFormat::I8);
-        assert_eq!(i8_samples, vec![-1.0]);
     }
 
     #[test]

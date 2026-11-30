@@ -87,6 +87,60 @@ async fn index_alias_serves_the_same_page() {
   assert!(html.contains("LIVELINK"), "alias page is not the UI");
 }
 
+/// The first Android milestone is the remote being installable, not a new
+/// player app: the manifest must declare a standalone phone shell, and it
+/// must point at the launcher icons that were actually added.
+#[tokio::test]
+async fn manifest_serves_standalone_installable_remote() {
+  let (status, content_type, manifest) = get("/manifest.webmanifest").await;
+  assert_eq!(status, 200);
+  assert_eq!(content_type, "application/manifest+json; charset=utf-8");
+
+  let manifest: serde_json::Value = serde_json::from_str(&manifest).expect("manifest json");
+  assert_eq!(manifest["display"], "standalone");
+  assert_eq!(manifest["start_url"], "/");
+  assert_eq!(manifest["scope"], "/");
+
+  let icons = manifest["icons"].as_array().expect("manifest icons");
+  assert!(
+    icons.iter().any(|icon| icon["src"] == "/icon-192.png"),
+    "manifest has no 192px launcher icon: {manifest}"
+  );
+  assert!(
+    icons.iter().any(|icon| icon["src"] == "/icon-512.png"),
+    "manifest has no 512px launcher icon: {manifest}"
+  );
+}
+
+/// Every manifest icon must be reachable: a 404 icon breaks the install
+/// prompt instead of failing cleanly at build time.
+#[tokio::test]
+async fn pwa_icons_and_service_worker_are_served() {
+  for (path, content_type) in [
+    ("/icon.svg", "image/svg+xml; charset=utf-8"),
+    ("/icon-192.png", "image/png"),
+    ("/icon-512.png", "image/png"),
+    ("/service-worker.js", "text/javascript; charset=utf-8"),
+  ] {
+    let (status, served_type, _body) = get(path).await;
+    assert_eq!(status, 200, "{path} did not serve");
+    assert_eq!(served_type, content_type, "{path} content type");
+  }
+}
+
+/// The worker must cache the shell and explicitly leave live state alone.
+/// Caching `/status` would make the phone remote show a TV that no longer
+/// exists.
+#[tokio::test]
+async fn service_worker_caches_shell_but_not_live_state() {
+  let (status, _content_type, worker) = get("/service-worker.js").await;
+  assert_eq!(status, 200);
+  assert!(worker.contains("livelink-remote-v1"), "worker has no cache version");
+  assert!(worker.contains("'/status'"), "worker does not exclude live status reads");
+  assert!(worker.contains("'/channels'"), "worker does not exclude channel reads");
+  assert!(worker.contains("fetch"), "worker has no fetch handler");
+}
+
 #[tokio::test]
 async fn the_api_routes_still_answer() {
   // The UI is registered ahead of the API routes; the API must still be
