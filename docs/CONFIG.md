@@ -464,7 +464,7 @@ WAV file.
 
 | `capture` | Producer | Where the audio comes from | Choose it when | Cost |
 |-----------|----------|----------------------------|----------------|------|
-| `microphone` | `MicrophoneCapture` | an input device, via `parecord` | you want live speech in the room | needs a working input device; Linux-only |
+| `microphone` | `MicrophoneCapture` | an input device, captured in Rust with `cpal` | you want live speech in the room | needs a working input device; no external capture command |
 | `pipewire`, `pa` | `PipeWireMonitorCapture` | the system's audio output (PulseAudio, or PipeWire's monitor source) | a source the resolver cannot pull directly, and being able to hear it is enough | records what the speakers emit, so a muted screen yields silence; Linux-only |
 | `application` | `ApplicationCapture` | a specific PipeWire application node, via `pw-record` | one app's audio matters, not the whole desktop | needs a PipeWire node id; Linux-only |
 | `record` | `FileCapture` | the player's dumped audio file | the player cooperates and audio is already being written | needs a file to exist; nothing before playback starts |
@@ -475,6 +475,8 @@ WAV file.
 default PulseAudio monitor. On PipeWire desktops the PulseAudio
 compatibility layer serves the same name, so no extra plumbing is needed.
 `microphone` reads `LIVELINK_MICROPHONE`, otherwise `default`.
+`LIVELINK_MICROPHONE_SECONDS` sets how long one microphone capture records
+before returning samples to Whisper (default 10).
 `application` reads `LIVELINK_APP_AUDIO_NODE`, otherwise `default`.
 
 A transcript made while a screen is muted is the expected, documented

@@ -1,7 +1,6 @@
 //! External episode discussion search and desktop integration.
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -159,60 +158,27 @@ fn merge_threads(threads: &mut Vec<ArchiveThread>, additional: Vec<ArchiveThread
 }
 
 /// Open a URL in the user's default browser.
+///
+/// Uses the platform browser integration from the `webbrowser` crate instead
+/// of spawning `xdg-open`/`open`/`start` directly from here.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("refusing to open non-HTTP URL".to_string());
     }
-    open_desktop_target(url)
+    webbrowser::open(url).map_err(|error| format!("failed to open URL: {error}"))
 }
 
 /// Open a path in the desktop file manager.
+///
+/// `webbrowser` converts local paths to `file://` URLs and uses the platform
+/// opener. On Android this deliberately returns an error rather than silently
+/// falling back to a desktop command that does not exist there.
 pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()));
     }
-    open_desktop_target(&path.to_string_lossy())
-}
-
-fn open_desktop_target(target: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(target);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(target);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg("start").arg("").arg(target);
-        command
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(target);
-        command
-    };
-
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("failed to open desktop target: {error}"))?;
-    std::thread::spawn(move || match child.wait() {
-        Ok(status) if !status.success() => {
-            tracing::warn!(%status, "desktop opener exited unsuccessfully");
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(error = %error, "desktop opener failed while waiting");
-        }
-    });
-    Ok(())
+    webbrowser::open(&path.to_string_lossy())
+        .map_err(|error| format!("failed to open path: {error}"))
 }
 
 fn parse_desuarchive_threads(value: &Value) -> Vec<ArchiveThread> {
