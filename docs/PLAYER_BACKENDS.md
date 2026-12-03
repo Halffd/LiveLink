@@ -215,6 +215,7 @@ LiveLink keys kept alongside them:
 | `Delete` | delete current subtitle cue and reload edited SRT |
 | `U` | undo last deleted subtitle cue |
 | `Shift+Delete` | open subtitle-track removal menu |
+| `F2` | OCR the current decoded frame and open the frame-OCR panel |
 
 #### Cue editing
 
@@ -222,6 +223,22 @@ LiveLink keys kept alongside them:
 `<config-dir>/edited-cues-<sid>-<pid>.srt`, removes the previous edited track, and
 loads the new file. `U` restores the most recent deleted cue. `Shift+Delete`
 removes whole subtitle tracks through mpv `sub-remove`.
+
+#### Frame OCR
+
+`F2` captures the current decoded mpv frame, opens the frame-OCR panel, shows
+the frame, and runs an external tesseract-compatible OCR tool on a worker
+thread. The OCR tool is configured with `ocr_tool` and invoked as:
+
+```text
+<ocr_tool> <captured-frame.png> stdout
+```
+
+The panel captures the image with mpv's own screenshot path, decodes the PNG
+into an egui texture, and makes the recognized text box the focused element
+when the panel opens. The text stays editable so recognition errors can be
+corrected. If the configured OCR tool is unavailable, the frame panel still
+opens and reports the OCR failure instead of silently showing no text.
 
 #### mpv `input.conf` commands
 

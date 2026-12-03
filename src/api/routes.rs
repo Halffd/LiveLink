@@ -8,16 +8,22 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::core::orchestrator::channel_ops::ChannelStatus;
 use crate::core::orchestrator::Orchestrator;
 use crate::core::state::StreamState;
+use crate::player_ui::subtitle::{self, SubtitleInfo};
 use crate::queue::queue::StreamSource;
 use crate::services::holodex::QueryOptions;
+use crate::services::transcript::TranscriptWorker;
 
 #[derive(Clone)]
 struct AppState {
     orchestrator: Arc<Orchestrator>,
     /// Sends (screen, url) pairs to the transcription worker.
     transcribe_trigger: Option<tokio::sync::mpsc::UnboundedSender<(u32, String)>>,
+    /// Gives the mobile companion access to the same cached transcript cue
+    /// files the desktop player attaches.
+    transcript_worker: Option<Arc<TranscriptWorker>>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +39,25 @@ struct StatusResponse {
     screens: Vec<ScreenStatus>,
     total_active: usize,
     max_streams: usize,
+}
+
+/// One companion cue line. The text is intentionally not tokenized here:
+/// the mobile client calls `/tokenize`, so furigana rules stay in one place.
+#[derive(Serialize)]
+struct CompanionCue {
+    #[serde(flatten)]
+    cue: SubtitleInfo,
+}
+
+/// Companion data for one screen: what is playing plus the transcript cues
+/// already generated for it. The cue list is the same parse the desktop
+/// subtitle panel consumes.
+#[derive(Serialize)]
+struct CompanionResponse {
+    screen: u32,
+    current: Option<ChannelStatus>,
+    transcript_path: Option<String>,
+    cues: Vec<CompanionCue>,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +301,42 @@ async fn get_channels(
         "current": current,
         "queue": queue,
     }))
+}
+
+/// Companion data for one screen: current channel plus transcript cues.
+///
+/// The cue parse uses the same subtitle parser as the desktop subtitle panel,
+/// so the mobile companion never reimplements SRT/ASS/VTT handling. Text is
+/// left untokenized; the client calls `/tokenize` for furigana.
+async fn companion(
+    State(state): State<AppState>,
+    Path(screen): Path<u32>,
+) -> Json<CompanionResponse> {
+    let current = state.orchestrator.current_channel(screen).await;
+    let mut transcript_path = None;
+    let mut cues = Vec::new();
+
+    if let Some(current) = &current {
+        if let Some(worker) = &state.transcript_worker {
+            if let Some(path) = worker.cached_srt(&current.url) {
+                transcript_path = Some(path.to_string_lossy().to_string());
+                let parse_path = path;
+                let parsed = tokio::task::spawn_blocking(move || {
+                    subtitle::parse_subtitles(&parse_path.to_string_lossy())
+                })
+                .await
+                .unwrap_or_default();
+                cues = parsed.into_iter().map(|cue| CompanionCue { cue }).collect();
+            }
+        }
+    }
+
+    Json(CompanionResponse {
+        screen,
+        current,
+        transcript_path,
+        cues,
+    })
 }
 
 async fn stop_stream(
@@ -661,8 +722,13 @@ async fn ui_service_worker() -> Response {
 pub fn create_router(
     orchestrator: Arc<Orchestrator>,
     transcribe_trigger: Option<tokio::sync::mpsc::UnboundedSender<(u32, String)>>,
+    transcript_worker: Option<Arc<TranscriptWorker>>,
 ) -> Router {
-  let app_state = AppState { orchestrator, transcribe_trigger };
+  let app_state = AppState {
+    orchestrator,
+    transcribe_trigger,
+    transcript_worker,
+  };
 
   Router::new()
     // The web front end, served by the same server as the API it drives.
@@ -681,6 +747,7 @@ pub fn create_router(
     .route("/organizations", get(get_organizations))
     .route("/filters", get(get_filters))
     .route("/screens", get(get_screens))
+    .route("/companion/:screen", get(companion))
     .route("/health", get(health_check))
     .route("/stream/start", post(start_stream))
     .route("/stream/stop", post(stop_stream))

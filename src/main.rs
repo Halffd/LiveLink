@@ -386,8 +386,19 @@ log_level: log_level.unwrap_or_else(|| "info".to_string()),
     // (which silently drops the user's imported dictionary).
     livelink::player_ui::reading::init_from_config_dir(std::path::Path::new(&config_dir));
 
+    // Companion routes need the same transcript cache path the worker uses,
+    // not a second hash function.
+    let transcript_worker = livelink::services::transcript::TranscriptWorker::new(
+        config.transcript.clone(),
+        std::path::Path::new(&config_dir),
+    );
+
     let orchestrator_for_api = orchestrator.clone();
-    let app = livelink::api::routes::create_router(orchestrator_for_api, Some(transcribe_tx));
+    let app = livelink::api::routes::create_router(
+        orchestrator_for_api,
+        Some(transcribe_tx),
+        Some(transcript_worker),
+    );
 
     let addr = format!("0.0.0.0:{}", port);
     info!("Starting API server on {}", addr);

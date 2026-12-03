@@ -14,7 +14,7 @@ use tower::ServiceExt;
 
 async fn router() -> axum::Router {
   let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
-  api_router(fixture_orchestrator(), Some(sender))
+  api_router(fixture_orchestrator(), Some(sender), None)
 }
 
 /// A live orchestrator with no screens, which is all the routes need to
@@ -193,7 +193,7 @@ async fn status_reports_the_configured_screens_and_cap() {
   let (_network_tx, network_rx) = tokio::sync::mpsc::channel(1);
   let orchestrator = Orchestrator::new(config, exit_rx, network_rx);
   let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
-  let response = api_router(orchestrator, Some(sender))
+  let response = api_router(orchestrator, Some(sender), None)
     .oneshot(
       axum::http::Request::builder()
         .uri("/status")

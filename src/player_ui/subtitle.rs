@@ -7,10 +7,12 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use serde::Serialize;
+
 use regex::Regex;
 
 /// One parsed subtitle line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubtitleInfo {
     /// Text with formatting tags removed
     pub text: String,

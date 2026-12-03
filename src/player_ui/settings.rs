@@ -132,6 +132,11 @@ pub struct PlayerUiSettings {
     /// commands (`mpv: add sub-delay +0.1`). `ignore` unbinds a key.
     #[serde(default)]
     pub hotkeys: BTreeMap<String, String>,
+    /// OCR executable used by the F2 frame-OCR panel. Tesseract-compatible:
+    /// invoked as `<ocr_tool> <screenshot.png> stdout`. Empty disables text
+    /// extraction; the captured frame still opens.
+    #[serde(default)]
+    pub ocr_tool: String,
     /// Optional mpv `input.conf` path. Empty checks `<config-dir>/input.conf`,
     /// `<config-dir>/mpv/input.conf`, then `$HOME/.config/mpv/input.conf`.
     #[serde(default)]
@@ -188,6 +193,7 @@ impl Default for PlayerUiSettings {
             mal_token: String::new(),
             hotkeys: BTreeMap::new(),
             mpv_input_conf: String::new(),
+            ocr_tool: "tesseract".to_string(),
         }
     }
 }

@@ -243,6 +243,42 @@ fn srt_timestamp(seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02},{milliseconds:03}")
 }
 
+/// Run a tesseract-compatible OCR tool over `path`. The command form is
+/// `<tool> <path> stdout`, which is how tesseract writes recognized text to
+/// standard output instead of creating a second file.
+fn ocr_image_with_tool(path: &Path, tool: &str) -> Result<String, String> {
+    let tool = tool.trim();
+    if tool.is_empty() {
+        return Err("ocr tool not configured in player-ui.toml".to_string());
+    }
+    if !path.exists() {
+        return Err(format!("captured frame not found: {}", path.display()));
+    }
+
+    let output = std::process::Command::new(tool)
+        .arg(path)
+        .arg("stdout")
+        .output()
+        .map_err(|error| format!("failed to run {tool}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{tool} exited with {}{}",
+            output.status,
+            if output.stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", String::from_utf8_lossy(&output.stderr).trim())
+            }
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err("OCR returned no text".to_string());
+    }
+    Ok(text)
+}
+
 pub struct PlayerApp {
     mpv: Option<MpvVideo>,
     playlist: Vec<String>,
@@ -400,6 +436,25 @@ pub struct PlayerApp {
     /// Whether the live subtitle file was already attached to mpv
     /// (sub-add once, sub-reload for every further update).
     ws_live_sub_added: bool,
+    /// Whether the frame-OCR panel is visible.
+    ocr_open: bool,
+    /// Text returned by the OCR tool for the captured frame. It stays
+    /// editable so the user can correct recognition before copying it.
+    ocr_text: String,
+    /// Panel status/error line for OCR capture/recognition.
+    ocr_status: Option<String>,
+    /// Last captured frame, decoded into an egui texture.
+    ocr_image: Option<egui::TextureHandle>,
+    /// Filesystem path of the last captured frame, so the UI can decode it
+    /// after the worker confirms the screenshot file exists.
+    ocr_path: Option<PathBuf>,
+    /// True while the OCR tool worker is running.
+    ocr_busy: bool,
+    /// Receiver for the OCR worker thread.
+    ocr_rx: Option<Receiver<Result<String, String>>>,
+    /// Focus the OCR text box when the next frame opens, so it is the first
+    /// highlighted element rather than an afterthought.
+    ocr_focus_pending: bool,
 }
 
 /// One channel row in the panel.
@@ -579,6 +634,14 @@ impl PlayerApp {
             ws_task_status: None,
             ws_live_sub_path: None,
             ws_live_sub_added: false,
+            ocr_open: false,
+            ocr_text: String::new(),
+            ocr_status: None,
+            ocr_image: None,
+            ocr_path: None,
+            ocr_busy: false,
+            ocr_rx: None,
+            ocr_focus_pending: false,
         };
         if let Some(server_url) = window.server_url.clone() {
             let (tx, rx) = std::sync::mpsc::channel::<ChannelsSnapshot>();
@@ -2468,6 +2531,7 @@ impl PlayerApp {
                     Instant::now(),
                 ));
             }
+            OcrCurrentFrame => self.ocr_current_frame(ctx),
 
             VideoPanRight => {
                 self.settings.video_pan_x = (self.settings.video_pan_x + 0.1).clamp(-1.0, 1.0);
@@ -2705,6 +2769,140 @@ impl PlayerApp {
                 self.srs_status = Some((format!("subtitle export failed: {error}"), Instant::now()))
             }
         }
+    }
+
+    /// Capture the current decoded mpv frame and run OCR over it on a worker
+    /// thread. The captured image stays visible while the run happens.
+    fn ocr_current_frame(&mut self, _ctx: &egui::Context) {
+        self.ocr_open = true;
+        self.ocr_focus_pending = true;
+        self.ocr_status = Some("capturing frame…".to_string());
+
+        let Some(mpv) = &mut self.mpv else {
+            self.ocr_status = Some("nothing playing to OCR".to_string());
+            return;
+        };
+        if self.current_source.is_empty() {
+            self.ocr_status = Some("nothing playing to OCR".to_string());
+            return;
+        }
+
+        let path = std::env::temp_dir()
+            .join("livelink-ocr")
+            .join(format!("{}.png", crate::player_ui::srs::artifact_stem()));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        mpv.screenshot_to_file(&path.to_string_lossy());
+        self.ocr_path = Some(path.clone());
+        self.ocr_image = None;
+
+        let tool = self.settings.ocr_tool.trim().to_string();
+        let capture_path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.ocr_busy = true;
+        std::thread::spawn(move || {
+            let result = ocr_image_with_tool(&capture_path, &tool);
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Decode the captured PNG into an egui texture. PNG is used rather than
+    /// the raw mpv framebuffer because it round-trips through mpv's own
+    /// screenshot command and keeps subtitles in the OCR input.
+    fn load_ocr_image(&mut self, ctx: &egui::Context, path: &Path) -> Result<(), String> {
+        let image = image::open(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let rgba = image.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let texture = ctx.load_texture(
+            "livestream-ocr-frame",
+            color,
+            egui::TextureOptions::default(),
+        );
+        self.ocr_image = Some(texture);
+        Ok(())
+    }
+
+    /// Apply OCR worker results and decode the captured frame when ready.
+    fn drain_ocr(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ocr_rx else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        self.ocr_rx = None;
+        self.ocr_busy = false;
+
+        if let Some(path) = self.ocr_path.clone() {
+            if let Err(error) = self.load_ocr_image(ctx, &path) {
+                self.ocr_status = Some(format!("frame decoded, but {error}"));
+            }
+        }
+
+        match result {
+            Ok(text) => {
+                self.ocr_text = text;
+                self.ocr_status = Some("OCR done".to_string());
+            }
+            Err(error) => self.ocr_status = Some(format!("OCR failed: {error}")),
+        }
+    }
+
+    /// The frame-OCR panel: captured image first, editable recognized text
+    /// below. The text box is focused when the panel opens so it is the first
+    /// highlighted element rather than the user having to hunt for it.
+    fn paint_ocr(&mut self, ctx: &egui::Context) {
+        if !self.ocr_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Frame OCR")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                if let Some(texture) = &self.ocr_image {
+                    ui.add(egui::Image::new((texture.id(), texture.size_vec2())).max_width(480.0));
+                } else {
+                    ui.label("capturing frame…");
+                }
+
+                ui.separator();
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut self.ocr_text)
+                        .hint_text("recognized text appears here")
+                        .desired_rows(8)
+                        .lock_focus(true),
+                );
+                if self.ocr_focus_pending {
+                    response.request_focus();
+                    self.ocr_focus_pending = false;
+                }
+
+                if self.ocr_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("reading frame…");
+                    });
+                } else if ui.button("Recapture").clicked() {
+                    self.ocr_current_frame(ctx);
+                }
+            });
+        if !open {
+            self.close_ocr_panel();
+        }
+    }
+
+    /// Closing the panel forgets its transient image/capture state, but keeps
+    /// the recognized text so reopening is cheap.
+    fn close_ocr_panel(&mut self) {
+        self.ocr_open = false;
+        self.ocr_busy = false;
+        self.ocr_focus_pending = false;
     }
 
     fn write_srt(&self, path: &Path, cues: &[SubtitleInfo]) -> Result<(), String> {
@@ -4088,6 +4286,7 @@ impl eframe::App for PlayerApp {
         self.drain_srs();
         self.drain_channels();
         self.drain_ws();
+        self.drain_ocr(ctx);
         self.handle_events();
         self.check_video_decode();
         self.render_mpv(frame);
@@ -4117,6 +4316,7 @@ impl eframe::App for PlayerApp {
             self.paint_video_context_menu(ctx);
             self.paint_media_menu(ctx);
             self.paint_hotkey_help(ctx);
+            self.paint_ocr(ctx);
         }
 
         let playing = self.mpv.as_ref().map(|m| m.playing).unwrap_or(false);

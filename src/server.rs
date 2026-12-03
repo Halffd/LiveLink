@@ -162,7 +162,14 @@ pub async fn serve_api(
   // tokenizes differently depending on which process answers.
   crate::player_ui::reading::init_from_config_dir(std::path::Path::new(config_dir));
 
-  let app = create_router(orchestrator, Some(transcribe_tx));
+  // Companion routes need the same transcript cache path the worker uses,
+  // not a second hash function.
+  let transcript_worker = TranscriptWorker::new(
+    ConfigLoader::with_base_path(config_dir).load().transcript,
+    std::path::Path::new(config_dir),
+  );
+
+  let app = create_router(orchestrator, Some(transcribe_tx), Some(transcript_worker));
 
   let addr = format!("0.0.0.0:{}", port);
   let listener = tokio::net::TcpListener::bind(&addr)
