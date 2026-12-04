@@ -455,6 +455,8 @@ pub struct PlayerApp {
     /// Focus the OCR text box when the next frame opens, so it is the first
     /// highlighted element rather than an afterthought.
     ocr_focus_pending: bool,
+    /// Native transcript browser: the cached transcripts and their history.
+    transcripts: super::transcripts::TranscriptBrowser,
 }
 
 /// One channel row in the panel.
@@ -642,6 +644,7 @@ impl PlayerApp {
             ocr_busy: false,
             ocr_rx: None,
             ocr_focus_pending: false,
+            transcripts: super::transcripts::TranscriptBrowser::new(),
         };
         if let Some(server_url) = window.server_url.clone() {
             let (tx, rx) = std::sync::mpsc::channel::<ChannelsSnapshot>();
@@ -2532,6 +2535,10 @@ impl PlayerApp {
                 ));
             }
             OcrCurrentFrame => self.ocr_current_frame(ctx),
+            ToggleTranscripts => {
+                let config_dir = self.config_dir.clone();
+                self.transcripts.toggle(&config_dir);
+            }
 
             VideoPanRight => {
                 self.settings.video_pan_x = (self.settings.video_pan_x + 0.1).clamp(-1.0, 1.0);
@@ -2903,6 +2910,35 @@ impl PlayerApp {
         self.ocr_open = false;
         self.ocr_busy = false;
         self.ocr_focus_pending = false;
+    }
+
+    /// Carry out what the transcript browser asked for. Attaching a cached
+    /// transcript is the real thing: the file is added as a subtitle track
+    /// and re-attached on the next media load, like any other external sub.
+    fn apply_transcript_action(&mut self, action: super::transcripts::TranscriptAction) {
+        use super::transcripts::TranscriptAction;
+        match action {
+            TranscriptAction::Attach(path) => {
+                let path_str = path.to_string_lossy().to_string();
+                if self.mpv.is_none() {
+                    self.srs_status = Some((
+                        format!("no player window: {}", path.display()),
+                        Instant::now(),
+                    ));
+                    return;
+                }
+                if let Some(mpv) = &mut self.mpv {
+                    mpv.sub_add(&path_str);
+                }
+                if !self.subtitles.contains(&path_str) {
+                    self.subtitles.push(path_str);
+                }
+                self.srs_status = Some((
+                    format!("attached transcript {}", path.display()),
+                    Instant::now(),
+                ));
+            }
+        }
     }
 
     fn write_srt(&self, path: &Path, cues: &[SubtitleInfo]) -> Result<(), String> {
@@ -4287,6 +4323,7 @@ impl eframe::App for PlayerApp {
         self.drain_channels();
         self.drain_ws();
         self.drain_ocr(ctx);
+        self.transcripts.drain_replies();
         self.handle_events();
         self.check_video_decode();
         self.render_mpv(frame);
@@ -4303,6 +4340,14 @@ impl eframe::App for PlayerApp {
             }
             if self.ws_open {
                 self.paint_whisper_subs(ctx);
+            }
+            if self.transcripts.visible() {
+                // The browser only ever names an action; attaching a
+                // transcript touches mpv, which this app owns.
+                let config_dir = self.config_dir.clone();
+                for action in self.transcripts.paint(ctx, &config_dir) {
+                    self.apply_transcript_action(action);
+                }
             }
             if self.sub_list_open {
                 self.paint_subtitle_list(ctx);

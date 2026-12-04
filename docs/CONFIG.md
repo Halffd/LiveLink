@@ -414,6 +414,26 @@ transcript made by one is reused by the other.
 | `transcribe_previous_streams` | `false` | At server startup, enqueue transcription jobs for streams already present in every screen queue. Dispatched through the worker pool, so set `whisper_jobs` above zero. |
 | `transcribe_previous_limit` | `0` | Maximum previous-stream jobs to enqueue. `0` means no limit. |
 
+### Transcript history
+
+Every transcription attempt is recorded in `<config_dir>/transcript-history.json`:
+the source URL, the screen, which backend and model did the work, when it
+started, how it ended, and the cache file it wrote. One row per source, so
+re-running a stream updates its row instead of appending a duplicate.
+
+The log lives in the config directory, not next to the transcripts, so copying
+the cache elsewhere does not drag a job log along with it. It is rewritten
+atomically under an advisory `flock` and merges against what is on disk, because
+the worker pool holds several workers in one process and the API server can be a
+separate one — an overwrite would drop whichever writer read the file first.
+
+Because cache file names are hashes of their source URL, the log is the only
+place the mapping lives. The transcript browser (`F3`) uses it to show which
+stream `4a1f….srt` came from, and so does `GET /transcripts`.
+
+If the log is missing or corrupt it is treated as empty: losing a history entry
+must never stop transcription.
+
 ### Whisper worker pool
 
 `whisper_jobs` starts persistent workers, not one thread per submitted

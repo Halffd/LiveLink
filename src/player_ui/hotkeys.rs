@@ -339,6 +339,7 @@ pub enum AppAction {
     CycleAudioTrack,
     CycleSubtitleOrder,
     OcrCurrentFrame,
+    ToggleTranscripts,
 
     QuitWithWatchLater,
 }
@@ -475,6 +476,7 @@ impl AppAction {
             CycleAudioTrack => "cycle_audio_track",
             CycleSubtitleOrder => "cycle_subtitle_order",
             OcrCurrentFrame => "ocr_current_frame",
+            ToggleTranscripts => "toggle_transcripts",
             QuitWithWatchLater => "quit_watch_later",
         }
     }
@@ -604,6 +606,7 @@ impl AppAction {
             "cycle_audio_track" | "cycle_audio" => CycleAudioTrack,
             "cycle_subtitle_order" => CycleSubtitleOrder,
             "ocr_current_frame" | "ocr" => OcrCurrentFrame,
+            "toggle_transcripts" | "transcripts" => ToggleTranscripts,
             "quit_watch_later" | "quit" => QuitWithWatchLater,
             _ => return Err(format!("unknown hotkey action '{name}'")),
         };
@@ -769,6 +772,7 @@ fn default_bindings() -> Vec<(Hotkey, AppAction)> {
         (Hotkey::new(egui::Key::J), CycleSubtitleOrder),
         (Hotkey::new(egui::Key::K), OpenSubtitleSelection),
         (Hotkey::new(egui::Key::F2), OcrCurrentFrame),
+        (Hotkey::new(egui::Key::F3), ToggleTranscripts),
         (Hotkey::new(egui::Key::Questionmark), ToggleHotkeyHelp),
         (Hotkey::new(egui::Key::Semicolon), ToggleSettings),
         (Hotkey::new(egui::Key::S).shift(), CopyScreenshot),

@@ -451,6 +451,59 @@ listening.
 
 ---
 
+### Transcript Browser
+
+```
+GET /transcripts
+```
+
+Every cached transcript, plus the history of the attempts that produced them.
+The cache file name is a hash of the source URL, so `url` is resolved from the
+history log and is `null` for a file the log does not name.
+
+**Response (200):**
+```json
+{
+  "dir": "/etc/livelink/transcripts",
+  "transcripts": [
+    {
+      "name": "cached.srt",
+      "path": "/etc/livelink/transcripts/cached.srt",
+      "url": "https://twitch.tv/videos/12345",
+      "bytes": 21453,
+      "cues": 2,
+      "duration_secs": 3630,
+      "preview": "first line",
+      "modified_secs": 1762139853
+    }
+  ],
+  "history": [
+    {
+      "id": 1,
+      "screen": 1,
+      "url": "https://twitch.tv/videos/12345",
+      "path": "/etc/livelink/transcripts/cached.srt",
+      "backend": "native",
+      "model": "ggml-small.bin",
+      "engine": "",
+      "started_at": 1700000000,
+      "finished_at": 1700000060,
+      "status": "completed",
+      "error": null
+    }
+  ]
+}
+```
+
+`transcripts` is newest-modified first. `history` is newest-started first, one
+row per source. `status` is one of `running`, `completed`, `failed`,
+`cancelled`, or `cached` (an existing transcript was attached instead of
+transcribed).
+
+`404` when no transcript worker is configured.
+
+---
+
 ### Save Config
 
 ```

@@ -15,6 +15,7 @@ use crate::player_ui::subtitle::{self, SubtitleInfo};
 use crate::queue::queue::StreamSource;
 use crate::services::holodex::QueryOptions;
 use crate::services::transcript::TranscriptWorker;
+use crate::services::transcript_history::{self, TranscriptRecord};
 
 #[derive(Clone)]
 struct AppState {
@@ -147,6 +148,82 @@ pub struct QueryRequest {
   pub status: Option<String>,
   pub platform: Option<String>,
   pub limit: Option<u32>,
+}
+
+/// One cached transcript file, with the source URL the cache name hides.
+///
+/// The cache path is a hash of the URL, so without the source a browser can
+/// only show that hash — and no one recognises which stream that was.
+#[derive(Serialize)]
+struct TranscriptEntry {
+    path: String,
+    name: String,
+    /// Source URL resolved from the history log, when it is known.
+    url: Option<String>,
+    bytes: u64,
+    cues: usize,
+    duration_secs: u64,
+    preview: String,
+    modified_secs: i64,
+}
+
+/// The transcript browser's answer: the cache contents plus the log.
+#[derive(Serialize)]
+struct TranscriptsResponse {
+    transcripts: Vec<TranscriptEntry>,
+    /// Newest first, one row per source.
+    history: Vec<TranscriptRecord>,
+    /// Directory the transcripts were read from, so a client can show it.
+    dir: String,
+}
+
+/// GET /transcripts — every cached transcript and the transcription history.
+///
+/// The directory scan parses each file to count its cues, so it runs on the
+/// blocking pool rather than the reactor.
+async fn get_transcripts(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let Some(worker) = &state.transcript_worker else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "no transcript worker configured".to_string(),
+        ));
+    };
+    let dir = worker.transcripts_dir().to_path_buf();
+    let history_path = worker.config_dir().join(transcript_history::HISTORY_FILE_NAME);
+
+    let (dir_display, files, records) = tokio::task::spawn_blocking(move || {
+        let files = transcript_history::scan_transcripts(&dir);
+        let records = transcript_history::TranscriptHistory::open(&history_path).entries();
+        (dir.to_string_lossy().to_string(), files, records)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let transcripts = files
+        .into_iter()
+        .map(|file| {
+            let url = transcript_history::source_url_for(&file.path, &records);
+            TranscriptEntry {
+                path: file.path.to_string_lossy().to_string(),
+                name: file.name(),
+                url,
+                bytes: file.bytes,
+                cues: file.cues,
+                duration_secs: file.duration_secs,
+                preview: file.preview,
+                modified_secs: file.modified_secs,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Ok(Json(serde_json::to_value(TranscriptsResponse {
+        transcripts,
+        history: records,
+        dir: dir_display,
+    })
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
 }
 
 #[derive(Serialize)]
@@ -748,6 +825,7 @@ pub fn create_router(
     .route("/filters", get(get_filters))
     .route("/screens", get(get_screens))
     .route("/companion/:screen", get(companion))
+    .route("/transcripts", get(get_transcripts))
     .route("/health", get(health_check))
     .route("/stream/start", post(start_stream))
     .route("/stream/stop", post(stop_stream))

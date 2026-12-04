@@ -20,6 +20,9 @@ use tracing::{debug, info, warn};
 use crate::config::TranscriptConfig;
 use crate::core::orchestrator::{Orchestrator, StreamChangeEvent, StreamChangeKind};
 use crate::player_ui::control;
+use crate::services::transcript_history::{
+    self, TranscriptHistory, TranscriptRecord, TranscriptStatus,
+};
 use crate::services::whisper_api;
 use crate::services::whisper_pool::WhisperWorkerPool;
 
@@ -46,6 +49,9 @@ pub struct TranscriptWorker {
     transcripts_dir: PathBuf,
     config_dir: PathBuf,
     followers: Followers,
+    /// Which sources were transcribed, how, and how it ended. Shared by every
+    /// worker profile in the pool and the browser that reads it back.
+    history: Arc<TranscriptHistory>,
 }
 
 /// Read the first admin API key out of a .whisper-subs `api_config.json`.
@@ -88,6 +94,9 @@ impl TranscriptWorker {
             transcripts_dir: transcripts_dir.clone(),
             config_dir: config_dir.to_path_buf(),
             followers: Arc::new(DashMap::new()),
+            history: Arc::new(TranscriptHistory::open(
+                config_dir.join(transcript_history::HISTORY_FILE_NAME),
+            )),
         })
     }
 
@@ -99,6 +108,106 @@ impl TranscriptWorker {
     /// The config directory the cache and audio artifacts are relative to.
     pub fn config_dir(&self) -> &std::path::Path {
         &self.config_dir
+    }
+
+    /// The directory generated `.srt` files are cached in. The browser reads
+    /// this same path, so it lists exactly what the player attaches.
+    pub fn transcripts_dir(&self) -> &std::path::Path {
+        &self.transcripts_dir
+    }
+
+    /// The transcription history log this worker records into.
+    pub fn history(&self) -> Arc<TranscriptHistory> {
+        Arc::clone(&self.history)
+    }
+
+    /// Record the start of a run (or that an existing transcript was reused).
+    /// A matching finished record is replaced, not duplicated, so re-running
+    /// a stream keeps one row per source.
+    fn record_start(
+        &self,
+        screen: u32,
+        url: &str,
+        path: Option<PathBuf>,
+        status: TranscriptStatus,
+    ) {
+        self.history.start(TranscriptRecord {
+            id: transcript_history::record_key(screen, url),
+            screen,
+            url: url.to_string(),
+            path: path.map(|p| p.to_string_lossy().to_string()),
+            backend: if self.config.native() {
+                "native"
+            } else {
+                "server"
+            }
+            .to_string(),
+            model: if self.config.native() {
+                self.config.whisper_model.clone()
+            } else {
+                self.config.model.clone()
+            },
+            engine: self.config.engine.clone(),
+            started_at: chrono::Utc::now().timestamp(),
+            finished_at: None,
+            status,
+            error: None,
+        });
+    }
+
+    /// Close an open record. False when nothing was recorded or it already
+    /// finished, so every caller can invoke it unconditionally.
+    fn record_finish(
+        &self,
+        screen: u32,
+        url: &str,
+        status: TranscriptStatus,
+        error: Option<String>,
+    ) {
+        let _ = self.history.finish(
+            transcript_history::record_key(screen, url),
+            status,
+            error,
+            chrono::Utc::now().timestamp(),
+        );
+    }
+
+    /// Record that a cached transcript was attached instead of transcribed.
+    /// `status` distinguishes "nothing recorded for this source, so the cache
+    /// hit is the only fact" from "a job was running, so close it as cached".
+    pub fn record_cached_attach(&self, screen: u32, url: &str, path: &std::path::Path) {
+        self.record_start(
+            screen,
+            url,
+            Some(path.to_path_buf()),
+            TranscriptStatus::Cached,
+        );
+    }
+
+    /// Close an open record for a source if one exists. Used where a job's
+    /// outcome cannot be named (a native run that outlives its stream), and
+    /// where a status is known but the error text is not.
+    pub fn record_finish_url(
+        &self,
+        screen: u32,
+        url: &str,
+        status: Option<TranscriptStatus>,
+        error: Option<String>,
+    ) {
+        if let Some(status) = status {
+            self.record_finish(screen, url, status, error);
+            return;
+        }
+        // No outcome known: leave a finished record only if one was open.
+        let key = transcript_history::record_key(screen, url);
+        if self.history.for_url(screen, url).is_some() {
+            let _ = self.history.finish(
+                key,
+                TranscriptStatus::Cancelled,
+                Some("stream stopped".to_string()),
+                chrono::Utc::now().timestamp(),
+            );
+        }
     }
 
     /// True while a follower for this (screen, url) job is still polling.
@@ -143,8 +252,7 @@ impl TranscriptWorker {
     pub fn srt_path(&self, url: &str) -> PathBuf {
         let mut hasher = DefaultHasher::new();
         url.hash(&mut hasher);
-        self
-            .transcripts_dir
+        self.transcripts_dir
             .join(format!("{:016x}.srt", hasher.finish()))
     }
 
@@ -195,6 +303,7 @@ impl TranscriptWorker {
         }
         let cache = self.srt_path(url);
         if cache.is_file() {
+            self.record_start(screen, url, Some(cache.clone()), TranscriptStatus::Cached);
             info!(screen, "attaching cached transcript");
             self.attach(screen, &cache).await;
             return false;
@@ -203,15 +312,16 @@ impl TranscriptWorker {
             return false;
         }
 
-// Native path: no server, capture + whisper.cpp in this process. Same
+        // Native path: no server, capture + whisper.cpp in this process. Same
         // cache file and the same attach() as the server path, so a transcript
         // made either way is reused by the other.
         if self.config.native() {
+            self.record_start(screen, url, Some(cache.clone()), TranscriptStatus::Running);
             self.follow_native(screen, url.to_string(), position_ms);
             return false;
         }
 
-let response = self
+        let response = self
             .request(
                 reqwest::Method::POST,
                 format!("{}{}", self.config.api_url, whisper_api::paths::TRANSCRIBE),
@@ -242,18 +352,37 @@ let response = self
                 Ok(task) => task.task_id,
                 Err(e) => {
                     warn!(url, error = %e, "transcription response unreadable");
+                    self.record_finish(
+                        screen,
+                        url,
+                        TranscriptStatus::Failed,
+                        Some(format!("transcription response unreadable: {e}")),
+                    );
                     return false;
                 }
             },
             Ok(resp) => {
                 debug!(url, status = %resp.status(), "transcription request rejected");
+                self.record_finish(
+                    screen,
+                    url,
+                    TranscriptStatus::Failed,
+                    Some(format!("request rejected: {}", resp.status())),
+                );
                 return false;
             }
             Err(e) => {
                 debug!(url, error = %e, "transcription api unreachable");
+                self.record_finish(
+                    screen,
+                    url,
+                    TranscriptStatus::Failed,
+                    Some(format!("transcription api unreachable: {e}")),
+                );
                 return false;
             }
         };
+        self.record_start(screen, url, Some(cache.clone()), TranscriptStatus::Running);
 
         info!(screen, task = %task_id, "transcription started");
         let follower = self.spawn_follower(screen, url.to_string(), task_id.clone());
@@ -267,10 +396,23 @@ let response = self
         if let Some((_, (handle, task_id))) = self.followers.remove(&(screen, url.to_string())) {
             handle.abort();
             debug!(screen, task = %task_id, "cancelled transcription follower");
+            // Only a job the log recorded is closed: `cancel` also runs for
+            // streams that were never transcribed, and those must not
+            // manufacture a history row.
+            self.record_finish(
+                screen,
+                url,
+                TranscriptStatus::Cancelled,
+                Some("stream stopped".to_string()),
+            );
             let _ = self
                 .request(
                     reqwest::Method::GET,
-                    format!("{}{}", self.config.api_url, whisper_api::paths::task_cancel(&task_id)),
+                    format!(
+                        "{}{}",
+                        self.config.api_url,
+                        whisper_api::paths::task_cancel(&task_id)
+                    ),
                 )
                 .send()
                 .await;
@@ -302,6 +444,12 @@ let response = self
         let mut engine: Box<dyn engine::Transcriber> = engine::build_engine(config);
         if engine.model_name() == "disabled" {
             debug!(screen, "native transcription disabled; nothing to do");
+            self.record_finish(
+                screen,
+                url,
+                TranscriptStatus::Failed,
+                Some("native engine disabled".to_string()),
+            );
             return;
         }
 
@@ -333,6 +481,12 @@ let response = self
                     error = %e,
                     "{} capture failed",
                     source_label
+                );
+                self.record_finish(
+                    screen,
+                    url,
+                    TranscriptStatus::Failed,
+                    Some(format!("{} capture failed: {e}", source_label)),
                 );
                 return;
             }
@@ -374,6 +528,12 @@ let response = self
                     }
                     Err(e) => {
                         warn!(screen, error = %e, "whisper failed on the file");
+                        self.record_finish(
+                            screen,
+                            url,
+                            TranscriptStatus::Failed,
+                            Some(format!("whisper failed on the file: {e}")),
+                        );
                         return;
                     }
                 }
@@ -382,7 +542,10 @@ let response = self
                 // Live streams and large files: chunk, keeping a
                 // stream-relative offset so the growing .srt stays in sync.
                 let chunk_seconds = config.chunk_seconds.max(1) as u64;
-                for (index, chunk) in capture::chunk_audio(&audio, chunk_seconds as u32).into_iter().enumerate() {
+                for (index, chunk) in capture::chunk_audio(&audio, chunk_seconds as u32)
+                    .into_iter()
+                    .enumerate()
+                {
                     // Chunk offset is file-relative; base_ms moves the whole
                     // run onto the player's clock.
                     let offset_ms = (index as i64) * (chunk_seconds as i64 * 1000) + base_ms as i64;
@@ -391,13 +554,18 @@ let response = self
                             for mut segment in chunk_segments.drain(..) {
                                 segment.start_ms =
                                     (segment.start_ms as i64 + offset_ms).max(0) as u64;
-                                segment.end_ms =
-                                    (segment.end_ms as i64 + offset_ms).max(0) as u64;
+                                segment.end_ms = (segment.end_ms as i64 + offset_ms).max(0) as u64;
                                 segments.push(segment);
                             }
                         }
                         Err(e) => {
                             warn!(screen, error = %e, chunk = index, "whisper failed on a chunk");
+                            self.record_finish(
+                                screen,
+                                url,
+                                TranscriptStatus::Failed,
+                                Some(format!("whisper failed on chunk {index}: {e}")),
+                            );
                             return;
                         }
                     }
@@ -410,6 +578,7 @@ let response = self
         //    half-written .srt mid-update.
         let srt = engine::to_srt(&segments);
         save_if_changed(&cache, &srt);
+        self.record_finish(screen, url, TranscriptStatus::Completed, None);
         info!(screen, path = %cache.display(), "native transcript written");
 
         // If the player already carries a subtitle track for this stream
@@ -482,9 +651,11 @@ let response = self
                 if !name.starts_with(&stem) || name == format!("{stem}.srt") {
                     continue;
                 }
-                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    ["srt", "ass", "ssa", "vtt", "sub"].contains(&e)
-                }) {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| ["srt", "ass", "ssa", "vtt", "sub"].contains(&e))
+                {
                     candidates.push(path);
                 }
             }
@@ -503,7 +674,12 @@ let response = self
         serde_json::json!({ "cmd": "sub-add", "url": path.to_string_lossy() }).to_string()
     }
 
-    fn spawn_follower(self: &Arc<Self>, screen: u32, url: String, task_id: String) -> JoinHandle<()> {
+    fn spawn_follower(
+        self: &Arc<Self>,
+        screen: u32,
+        url: String,
+        task_id: String,
+    ) -> JoinHandle<()> {
         let worker = Arc::clone(self);
         tokio::spawn(async move {
             worker.follow(screen, url, task_id).await;
@@ -514,18 +690,18 @@ let response = self
     /// attaching it to the player window on first availability.
     async fn follow(self: Arc<Self>, screen: u32, url: String, task_id: String) {
         let cache = self.srt_path(&url);
-        let key = (screen, url);
+        let key = (screen, url.clone());
         let mut attached = cache.is_file(); // cached files were attached by handle()
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
 
-            let status_url = format!("{}{}", self.config.api_url, whisper_api::paths::task(&task_id));
-            let status = match self
-                .request(reqwest::Method::GET, status_url)
-                .send()
-                .await
-            {
+            let status_url = format!(
+                "{}{}",
+                self.config.api_url,
+                whisper_api::paths::task(&task_id)
+            );
+            let status = match self.request(reqwest::Method::GET, status_url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.json::<TaskStatus>().await {
                     Ok(task) => task.status,
                     Err(e) => {
@@ -552,10 +728,21 @@ let response = self
                             self.attach(screen, &cache).await;
                         }
                     }
+                    self.record_finish(screen, &url, TranscriptStatus::Completed, None);
                     break;
                 }
                 "failed" | "cancelled" => {
                     debug!(task = %task_id, status = %status, "transcription ended without result");
+                    self.record_finish(
+                        screen,
+                        &url,
+                        if status == "cancelled" {
+                            TranscriptStatus::Cancelled
+                        } else {
+                            TranscriptStatus::Failed
+                        },
+                        Some(format!("transcription task {status}")),
+                    );
                     break;
                 }
                 _ => {
@@ -575,7 +762,11 @@ let response = self
     }
 
     async fn fetch_subtitles(&self, task_id: &str) -> Option<String> {
-        let url = format!("{}{}", self.config.api_url, whisper_api::paths::task_subtitles(task_id));
+        let url = format!(
+            "{}{}",
+            self.config.api_url,
+            whisper_api::paths::task_subtitles(task_id)
+        );
         let response = self.request(reqwest::Method::GET, url).send().await.ok()?;
         if !response.status().is_success() {
             return None;
@@ -745,17 +936,30 @@ mod tests {
 
     #[test]
     fn saves_only_when_content_differs() {
-        let dir = std::env::temp_dir().join(format!("livelink-transcript-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("livelink-transcript-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.srt");
 
-        assert!(save_if_changed(&path, "1\n00:00:01,000 --> 00:00:02,000\nhello\n"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n00:00:01,000 --> 00:00:02,000\nhello\n");
+        assert!(save_if_changed(
+            &path,
+            "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+        );
         // Same content: no rewrite.
-        assert!(!save_if_changed(&path, "1\n00:00:01,000 --> 00:00:02,000\nhello\n"));
+        assert!(!save_if_changed(
+            &path,
+            "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+        ));
         // Grown content: rewritten.
-        assert!(save_if_changed(&path, "1\n00:00:01,000 --> 00:00:02,000\nhello\n2\n00:00:05,000 --> 00:00:06,000\nbye\n"));
+        assert!(save_if_changed(
+            &path,
+            "1\n00:00:01,000 --> 00:00:02,000\nhello\n2\n00:00:05,000 --> 00:00:06,000\nbye\n"
+        ));
         assert!(!path.with_extension("srt.tmp").exists());
     }
 
@@ -764,7 +968,9 @@ mod tests {
         assert!(TranscriptWorker::transcribable("http://x/y"));
         assert!(TranscriptWorker::transcribable("https://x/y"));
         assert!(!TranscriptWorker::transcribable("rtmp://x/y"));
-        assert!(!TranscriptWorker::transcribable("/definitely/not/a/file.mp4"));
+        assert!(!TranscriptWorker::transcribable(
+            "/definitely/not/a/file.mp4"
+        ));
     }
 
     /// The audio/video offset: captured audio is file-relative, the player is
@@ -773,7 +979,7 @@ mod tests {
     #[test]
     fn unknown_position_is_a_no_op_and_known_position_shifts() {
         // Mirrors the arithmetic in transcribe_native.
-let shift = |base_ms: Option<u64>, start_ms: u64| -> u64 {
+        let shift = |base_ms: Option<u64>, start_ms: u64| -> u64 {
             let base = base_ms.unwrap_or(0) as i64;
             (start_ms as i64 + base).max(0) as u64
         };

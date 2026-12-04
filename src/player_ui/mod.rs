@@ -15,6 +15,7 @@ pub mod settings;
 pub mod srs;
 pub mod subtitle;
 pub mod tracker;
+pub mod transcripts;
 pub mod whisper_subs;
 
 use std::path::{Path, PathBuf};

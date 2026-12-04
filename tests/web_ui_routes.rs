@@ -247,6 +247,125 @@ async fn post_json(path: &str, body: serde_json::Value) -> (axum::http::StatusCo
   (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// Build a router whose transcript worker reads a real cache directory, so
+/// the browser route serves files that exist rather than a fixture.
+fn transcripts_router(config_dir: &std::path::Path) -> axum::Router {
+  let worker = livelink::services::transcript::TranscriptWorker::new(
+    livelink::config::TranscriptConfig::default(),
+    config_dir,
+  );
+  let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
+  api_router(fixture_orchestrator(), Some(sender), Some(worker))
+}
+
+/// GET one path from a specific router, as (status, body).
+async fn get_from(
+  router: axum::Router,
+  path: &str,
+) -> (axum::http::StatusCode, String) {
+  let response = router
+    .oneshot(
+      axum::http::Request::builder()
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .unwrap(),
+    )
+    .await
+    .expect("router answered");
+  let status = response.status();
+  let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+    .await
+    .expect("body read");
+  (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// The cache file name is a hash of the source URL, so without the history
+/// log the browser can only show that hash — which is exactly the "which
+/// stream was this?" failure. The route must join the two and also report
+/// the facts (cues, duration) a client needs to pick a transcript.
+#[tokio::test]
+async fn transcripts_lists_cached_files_with_their_source() {
+  let dir = tempfile::tempdir().expect("temp config dir");
+  let transcripts = dir.path().join("transcripts");
+  std::fs::create_dir_all(&transcripts).expect("transcript cache dir");
+
+  std::fs::write(
+    transcripts.join("cached.srt"),
+    "1\n00:00:01,000 --> 00:00:02,000\nfirst line\n\n2\n01:00:00,000 --> 01:00:30,000\nsecond\n",
+  )
+  .expect("write transcript");
+  std::fs::write(transcripts.join("ignored.txt"), "not a transcript").expect("write other file");
+
+  // A log row naming the stream, which is the only place the mapping lives.
+  let history = serde_json::json!([
+    {
+      "id": 1,
+      "screen": 1,
+      "url": "https://twitch.tv/videos/12345",
+      "path": transcripts.join("cached.srt").to_string_lossy(),
+      "backend": "native",
+      "model": "ggml-small.bin",
+      "started_at": 1_700_000_000,
+      "finished_at": 1_700_000_060,
+      "status": "completed"
+    }
+  ]);
+  std::fs::write(
+    dir.path().join("transcript-history.json"),
+    serde_json::to_string_pretty(&history).expect("history json"),
+  )
+  .expect("write history");
+
+  let (status, body) = get_from(transcripts_router(dir.path()), "/transcripts").await;
+  assert_eq!(status, 200, "transcripts route failed: {body}");
+
+  let payload: serde_json::Value = serde_json::from_str(&body).expect("transcripts json");
+  let entries = payload["transcripts"].as_array().expect("transcripts array");
+  assert_eq!(entries.len(), 1, "non-transcript file was listed: {body}");
+
+  let entry = &entries[0];
+  assert_eq!(entry["name"], "cached.srt");
+  assert_eq!(entry["cues"], 2, "cue count must come from the file: {body}");
+  assert_eq!(entry["duration_secs"], 3630);
+  assert_eq!(entry["preview"], "first line");
+  assert_eq!(
+    entry["url"], "https://twitch.tv/videos/12345",
+    "cache name is a hash; the source must come from the log: {body}"
+  );
+
+  // The history is served with it, so a client can show the attempt.
+  let history = payload["history"].as_array().expect("history array");
+  assert_eq!(history.len(), 1);
+  assert_eq!(history[0]["status"], "completed");
+  assert_eq!(history[0]["model"], "ggml-small.bin");
+
+  // The directory the scan read, so a client can name it.
+  assert_eq!(
+    payload["dir"],
+    transcripts.to_string_lossy().to_string(),
+    "wrong cache directory: {body}"
+  );
+}
+
+/// An empty cache is an empty list, not an error: the browser is opened
+/// before anything has been transcribed.
+#[tokio::test]
+async fn transcripts_with_an_empty_cache_is_an_empty_list() {
+  let dir = tempfile::tempdir().expect("temp config dir");
+  let (status, body) = get_from(transcripts_router(dir.path()), "/transcripts").await;
+  assert_eq!(status, 200, "empty cache failed: {body}");
+
+  let payload: serde_json::Value = serde_json::from_str(&body).expect("transcripts json");
+  assert!(payload["transcripts"]
+    .as_array()
+    .expect("transcripts array")
+    .is_empty());
+  assert!(payload["history"]
+    .as_array()
+    .expect("history array")
+    .is_empty());
+}
+
 /// The mobile companion depends on `/tokenize`, and the mode that silently
 /// fails is "returns 200 with an empty token list" — a client renders an
 /// empty overlay and never learns the tokenizer never loaded. These checks

@@ -216,6 +216,7 @@ LiveLink keys kept alongside them:
 | `U` | undo last deleted subtitle cue |
 | `Shift+Delete` | open subtitle-track removal menu |
 | `F2` | OCR the current decoded frame and open the frame-OCR panel |
+| `F3` | toggle the transcript browser |
 
 #### Cue editing
 
@@ -239,6 +240,31 @@ into an egui texture, and makes the recognized text box the focused element
 when the panel opens. The text stays editable so recognition errors can be
 corrected. If the configured OCR tool is unavailable, the frame panel still
 opens and reports the OCR failure instead of silently showing no text.
+
+#### Transcript browser
+
+`F3` opens the transcript browser: every `.srt` the transcription worker left
+in the cache, and the history of the attempts that produced them. The filter
+box matches transcript file names, source URLs, previews, and cue text, so
+"that line about the merger arc" finds the transcript and the cues inside it.
+
+The **Files** view lists the transcripts newest-modified first with their cue
+count. Selecting one reads its cues from the file itself — the same parser the
+subtitle panel uses, so SRT, VTT, and ASS all work — and **Attach to player**
+loads it as a subtitle track, exactly like any external subtitle file.
+
+The **History** view is the job log: source, screen, backend/model, start time,
+and outcome (`running`, `completed`, `failed`, `cancelled`, `cached`). One row
+per source, so re-running a stream updates its row instead of duplicating it.
+`Clear log` deletes the log file; it does not touch any transcript.
+
+Both views come from `transcript_dir` (see
+[CONFIG.md](CONFIG.md#transcript-history)); the source URL for each file is
+resolved from the history log, because the cache file name is a hash of it.
+Directory scans run on a worker thread, since counting cues means reading and
+parsing every file.
+
+The same data is served to the Android remote by `GET /transcripts`.
 
 #### mpv `input.conf` commands
 

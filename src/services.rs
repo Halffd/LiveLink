@@ -9,6 +9,7 @@ pub mod niconico;
 pub mod network;
 pub mod player;
 pub mod transcript;
+pub mod transcript_history;
 pub mod twitch;
 pub mod whisper_api;
 pub mod whisper_native;

@@ -147,6 +147,9 @@ impl WhisperWorkerPool {
                     url,
                     "native whisper job cannot be aborted mid-inference; its transcript may still land"
                 );
+                // The run continues, so the record stays open: closing it as
+                // cancelled would contradict the transcript that lands later.
+                self.clients[0].record_finish_url(screen, url, None, None);
             }
             ActiveKind::Queued => {}
         }
@@ -245,6 +248,9 @@ async fn run_worker(
 
         if spec.is_native() {
             if let Some(path) = client.cached_srt(&job.url) {
+                // A cache hit is a real outcome for the history log: the
+                // transcript existed, nothing was transcribed.
+                client.record_cached_attach(job.screen, &job.url, &path);
                 client.attach_cached(job.screen, &path).await;
                 pool.remove_if_id(&key, job.id).await;
                 continue;
