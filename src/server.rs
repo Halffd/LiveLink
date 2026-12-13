@@ -9,7 +9,7 @@ use crate::services::network::{NetworkEvent, NetworkMonitor};
 use crate::services::transcript::TranscriptWorker;
 use crate::services::whisper_pool::WhisperWorkerPool;
 use std::sync::Arc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tokio::sync::mpsc;
 
 /// Build the orchestrator from config: register screens, populate queues,
@@ -71,6 +71,7 @@ pub async fn build_orchestrator(
   };
 
   let orchestrator = Orchestrator::new(orchestrator_config, exit_rx, network_receiver);
+  spawn_stream_change_forwarder(&orchestrator);
 
   for screen_cfg in orchestrator.config.screens.iter().filter(|s| s.enabled) {
     orchestrator.register_screen(screen_cfg.screen).await;
@@ -87,6 +88,51 @@ pub async fn build_orchestrator(
   // its screens registered, and then sits idle, which is the "configured
   // streams never launch" report. `build_orchestrator` promised this in its
   // own docstring but never called it (the helper had no callers).
+  // Forward stream changes to standalone player windows listening on the
+  // control port convention (DEFAULT_BASE_PORT + screen). Without this the
+  // headless daemon owns the queue and marks screens Playing, but a window
+  // never receives `play`, so `livelink-server` alone produces no playback
+  // and no auto-advance: `main.rs` started a forwarder at boot, and this
+  // binary's copied `build_orchestrator` did not inherit it. Best-effort:
+  // no listener on a screen just means there is no player window for it.
+  {
+    let mut stream_changes = orchestrator.subscribe_stream_changes();
+    tokio::spawn(async move {
+      loop {
+        match stream_changes.recv().await {
+          Ok(event) => {
+            let port = crate::player_ui::control::DEFAULT_BASE_PORT
+              .saturating_add(u16::try_from(event.screen).unwrap_or(0));
+            let line = match event.kind {
+              crate::core::orchestrator::StreamChangeKind::Started => {
+                serde_json::json!({ "cmd": "play", "url": event.url }).to_string()
+              }
+              crate::core::orchestrator::StreamChangeKind::Stopped => {
+                serde_json::json!({ "cmd": "stop" }).to_string()
+              }
+            };
+            match crate::player_ui::control::send_command(port, &line).await {
+              Ok(()) => info!(
+                screen = event.screen,
+                kind = ?event.kind,
+                "forwarded stream change to player window"
+              ),
+              Err(e) => debug!(
+                screen = event.screen,
+                error = %e,
+                "no player window listening on control port"
+              ),
+            }
+          }
+          Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+            warn!(skipped = n, "stream change receiver lagged");
+          }
+          Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+      }
+    });
+  }
+
   let screen_configs = orchestrator.config.screens.clone();
   populate_and_autostart(&orchestrator, &screen_configs).await?;
 
@@ -110,6 +156,56 @@ pub async fn build_orchestrator(
   }
 
   Ok((orchestrator, transcribe_tx))
+}
+
+/// Forward an orchestrator's stream changes to standalone player windows,
+/// listening on the control port convention (`DEFAULT_BASE_PORT + screen`).
+///
+/// Windows that receive a `play` load the URL and report back their own
+/// end-of-file and next/prev over the API, so this one link closes the whole
+/// window-playback loop: the queue advances on both sides and the change
+/// event loads the next channel.
+///
+/// Must be called before `populate_and_autostart` emits its first `Started`:
+/// a receiver created afterwards misses those events and the windows stay
+/// blank until the next channel change. Best-effort by design — no listener
+/// on a screen just means there is no player window for it.
+pub fn spawn_stream_change_forwarder(orchestrator: &Arc<Orchestrator>) {
+  let mut stream_changes = orchestrator.subscribe_stream_changes();
+  tokio::spawn(async move {
+    loop {
+      match stream_changes.recv().await {
+        Ok(event) => {
+          let port = crate::player_ui::control::DEFAULT_BASE_PORT
+            .saturating_add(u16::try_from(event.screen).unwrap_or(0));
+          let line = match event.kind {
+            crate::core::orchestrator::StreamChangeKind::Started => {
+              serde_json::json!({ "cmd": "play", "url": event.url }).to_string()
+            }
+            crate::core::orchestrator::StreamChangeKind::Stopped => {
+              serde_json::json!({ "cmd": "stop" }).to_string()
+            }
+          };
+          match crate::player_ui::control::send_command(port, &line).await {
+            Ok(()) => info!(
+              screen = event.screen,
+              kind = ?event.kind,
+              "forwarded stream change to player window"
+            ),
+            Err(e) => debug!(
+              screen = event.screen,
+              error = %e,
+              "no player window listening on control port"
+            ),
+          }
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+          warn!(skipped = n, "stream change receiver lagged");
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+      }
+    }
+  });
 }
 
 /// Populate all screens and auto-start enabled ones, per main.rs behavior.

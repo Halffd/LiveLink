@@ -16,7 +16,7 @@ use livelink::server::serve_api;
 struct Args {
   #[arg(short, long, default_value = "config", help = "Config directory")]
   config_dir: String,
-  #[arg(short = 'P', long, default_value_t = 3001, help = "API server port")]
+  #[arg(short = 'P', long, default_value_t = livelink::DEFAULT_SERVER_PORT, help = "API server port")]
   port: u16,
 }
 
@@ -39,6 +39,18 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+  // Same precedence as the player windows: explicit `-P`, else `PORT` from
+  // the environment, else the shared default. Without this a server started
+  // by hand on 3399 and a window defaulting to 3001 never meet.
+  let port = if args.port == livelink::DEFAULT_SERVER_PORT {
+    std::env::var("PORT")
+      .ok()
+      .and_then(|p| p.trim().parse::<u16>().ok())
+      .filter(|p| *p != 0)
+      .unwrap_or(livelink::DEFAULT_SERVER_PORT)
+  } else {
+    args.port
+  };
   let config = ConfigLoader::with_base_path(&args.config_dir).load();
   let mpv_config_dir = config
     .mpv
@@ -57,6 +69,6 @@ async fn run(args: Args) -> Result<(), String> {
     )
     .await?;
 
-  serve_api(orchestrator, transcribe_tx, args.port, &args.config_dir).await?;
+  serve_api(orchestrator, transcribe_tx, port, &args.config_dir).await?;
   Ok(())
 }

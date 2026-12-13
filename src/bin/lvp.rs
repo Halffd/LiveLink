@@ -13,7 +13,7 @@ use clap::Parser;
 struct Args {
   #[arg(short, long, default_value = "config", help = "Config directory (screens, mpv, streamlink)")]
   config_dir: String,
-  #[arg(short = 'P', long, default_value_t = 3001, help = "LiveLink server port for channel surfing (0 = none)")]
+  #[arg(short = 'P', long, default_value_t = livelink::DEFAULT_SERVER_PORT, help = "LiveLink server port for channel surfing (0 = none)")]
   port: u16,
   #[command(flatten)]
   player: livelink::cli::commands::PlayerUiCommand,
@@ -47,6 +47,19 @@ fn main() -> Result<(), String> {
   }
   let config =
     livelink::config::ConfigLoader::with_base_path(&args.config_dir).load();
+  // Port precedence: explicit `-P`, else `PORT` from the environment (the
+  // `.env` the config loader reads), else the shared default. A server
+  // started with `--port 3399` is only reachable when the window is told
+  // the same number, so 3001 is not assumed blindly.
+  let port = if args.port == livelink::DEFAULT_SERVER_PORT {
+    std::env::var("PORT")
+      .ok()
+      .and_then(|p| p.trim().parse::<u16>().ok())
+      .filter(|p| *p != 0)
+      .unwrap_or(livelink::DEFAULT_SERVER_PORT)
+  } else {
+    args.port
+  };
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
@@ -57,7 +70,7 @@ fn main() -> Result<(), String> {
     &config.streamlink.path,
     &config.mpv.path,
     &args.config_dir,
-    args.port,
+    port,
     config.player.daemon,
   ))
 }

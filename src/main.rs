@@ -84,7 +84,7 @@ async fn main() {
           cli.log_dir.unwrap_or_else(|| "logs".to_string()),
         )
     } else {
-        ("mpv_config".to_string(), "config".to_string(), 3001u16, false, false, false, None, "player.log".to_string(), "logs".to_string())
+        ("mpv_config".to_string(), "config".to_string(), livelink::DEFAULT_SERVER_PORT, false, false, false, None, "player.log".to_string(), "logs".to_string())
     };
 
     setup_logging(debug, log_level.clone(), log_file.clone(), log_dir.clone());
@@ -164,46 +164,11 @@ log_level: log_level.unwrap_or_else(|| "info".to_string()),
     let (transcribe_tx, transcribe_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u32, String)>();
 
-    // Forward stream changes to standalone player windows listening on the
-    // control port convention (DEFAULT_BASE_PORT + screen). Best-effort: no
-    // listener on a screen just means there is no player window for it.
-    {
-        let mut stream_changes = orchestrator.subscribe_stream_changes();
-        tokio::spawn(async move {
-            loop {
-                match stream_changes.recv().await {
-                    Ok(event) => {
-                        let port = livelink::player_ui::control::DEFAULT_BASE_PORT
-                            .saturating_add(u16::try_from(event.screen).unwrap_or(0));
-                        let line = match event.kind {
-                            livelink::core::orchestrator::StreamChangeKind::Started => {
-                                serde_json::json!({"cmd": "play", "url": event.url}).to_string()
-                            }
-                            livelink::core::orchestrator::StreamChangeKind::Stopped => {
-                                serde_json::json!({"cmd": "stop"}).to_string()
-                            }
-                        };
-                        match livelink::player_ui::control::send_command(port, &line).await {
-                            Ok(()) => info!(
-                                screen = event.screen,
-                                kind = ?event.kind,
-                                "forwarded stream change to player window"
-                            ),
-                            Err(e) => debug!(
-                                screen = event.screen,
-                                error = %e,
-                                "no player window listening on control port"
-                            ),
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(skipped = n, "stream change receiver lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    // Forward stream changes to standalone player windows: without it a
+    // window never receives `play`, so window playback is dead until the
+    // next channel change. Shared with the headless server so both binaries
+    // behave the same.
+    livelink::server::spawn_stream_change_forwarder(&orchestrator);
 
     tokio::spawn(async move {
         network_monitor.start().await;

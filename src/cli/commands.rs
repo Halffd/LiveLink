@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use tracing::warn;
+use tracing::{debug, info, warn};
 use std::sync::Arc;
 
 use std::process::{Command, Stdio};
@@ -17,7 +17,7 @@ pub struct Cli {
   pub config_dir: String,
   #[arg(long, global = true, default_value = "mpv_config")]
   pub mpv_config_dir: String,
-  #[arg(short = 'P', long, global = true, default_value_t = 3001)]
+  #[arg(short = 'P', long, global = true, default_value_t = crate::DEFAULT_SERVER_PORT)]
   pub port: u16,
   #[arg(short = 'd', long, global = true, help = "Enable debug logging")]
   pub debug: bool,
@@ -354,6 +354,193 @@ async fn send_subtitle_command(screen: u32, line: serde_json::Value) -> Result<(
     Ok(())
 }
 
+/// How a reachability probe over HTTP ended. Callers need the difference:
+/// a refused connection means nothing is listening, a non-success status
+/// means something answered but is not healthy, and a body that cannot be
+/// read at all means the transport died mid-response. Collapsing them into
+/// `bool` is exactly what made the old `/status` probe look like "server
+/// down" while the API was answering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthProbe {
+  /// A listener answered and the health check succeeded.
+  Up,
+  /// No listener on the port: connection refused or timed out.
+  Unreachable,
+  /// A listener answered, but with a non-success status.
+  HttpError(u16),
+  /// The request itself failed (DNS, TLS, transport).
+  Transport(String),
+}
+
+/// Probe the server's health endpoint, distinguishing transport failure from
+/// an unhealthy or non-answering listener. `attempts` × `gap_ms` bounds the
+/// wait, so a starting daemon is given time to bind without hanging the
+/// caller forever.
+///
+/// The endpoint is `/health` — the one the API actually implements. It says
+/// the API is alive, nothing about players or streams.
+pub async fn probe_server_health(url: &str, attempts: u32, gap_ms: u64) -> bool {
+  for attempt in 0..attempts {
+    match reqwest::get(url).await {
+      Ok(resp) if resp.status().is_success() => return true,
+      Ok(resp) => {
+        debug!(
+          attempt,
+          status = %resp.status(),
+          "server health probe got a non-success status"
+        );
+        return false;
+      }
+      Err(e) if attempt + 1 < attempts => {
+        debug!(attempt, error = %e, "server health probe failed, retrying");
+        sleep(Duration::from_millis(gap_ms)).await;
+      }
+      Err(e) => {
+        debug!(attempt, error = %e, "server health probe gave up");
+        return false;
+      }
+    }
+  }
+  false
+}
+
+/// Full health probe with its outcome, for callers that report the reason.
+pub async fn probe_server_health_detail(url: &str) -> HealthProbe {
+  match reqwest::get(url).await {
+    Ok(resp) if resp.status().is_success() => HealthProbe::Up,
+    Ok(resp) => HealthProbe::HttpError(resp.status().as_u16()),
+    Err(e) if e.is_connect() => HealthProbe::Unreachable,
+    Err(e) => HealthProbe::Transport(e.to_string()),
+  }
+}
+
+/// The URL the player window uses to reach the server, and the endpoint the
+/// reachability probe polls. Built from one place so a window can never
+/// probe a port different from the one it talks to afterwards.
+pub fn player_server_url(port: u16) -> String {
+  format!("http://localhost:{port}")
+}
+
+/// The server's health endpoint: the API's own `/health` route, which says
+/// the API is alive and nothing else.
+pub fn health_url(port: u16) -> String {
+  format!("{}/health", player_server_url(port))
+}
+
+/// Spawn the headless server daemon and wait for it to become healthy.
+///
+/// The child keeps its stdio so a startup failure is visible instead of
+/// silently vanishing, and its liveness is tracked with `try_wait` so "the
+/// child died during startup" is reported as such rather than looking
+/// identical to "nothing came up in time". Returns whether the server is
+/// answering on the probed port afterwards.
+pub async fn spawn_server_daemon(
+  screen: u32,
+  config_dir: &str,
+  server_port: u16,
+  probe_url: &str,
+) -> bool {
+  let daemon_path = std::env::current_exe()
+    .ok()
+    .map(|mut p| {
+      p.set_file_name("livelink-server");
+      p
+    })
+    .unwrap_or_else(|| std::path::PathBuf::from("livelink-server"));
+
+  spawn_server_daemon_from(
+    screen,
+    config_dir,
+    server_port,
+    probe_url,
+    &daemon_path,
+    DAEMON_POLL_INTERVAL,
+    DAEMON_STARTUP_ATTEMPTS,
+  )
+  .await
+}
+
+/// How long to wait between daemon health probes, and how many probes before
+/// giving up. 10 × 500ms covers a cold build's `build_orchestrator` (which
+/// fetches Holodex and Twitch before the listener binds) without making a
+/// failed start feel like a hang.
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DAEMON_STARTUP_ATTEMPTS: u32 = 10;
+
+/// [`spawn_server_daemon`] with the binary path and cadence injected, so a
+/// test can point it at a path that cannot run without waiting out real
+/// intervals.
+async fn spawn_server_daemon_from(
+  screen: u32,
+  config_dir: &str,
+  server_port: u16,
+  probe_url: &str,
+  daemon_path: &std::path::Path,
+  poll_interval: Duration,
+  attempts: u32,
+) -> bool {
+  info!(
+    screen,
+    daemon = %daemon_path.display(),
+    port = server_port,
+    "spawning server daemon for channel surfing"
+  );
+
+  let mut child = match Command::new(daemon_path)
+    .arg("--config-dir")
+    .arg(config_dir)
+    .arg("-P")
+    .arg(server_port.to_string())
+    .stdin(Stdio::null())
+    .spawn()
+  {
+    Ok(child) => child,
+    Err(e) => {
+      warn!(
+        screen,
+        error = %e,
+        "failed to spawn server daemon {}",
+        daemon_path.display()
+      );
+      return false;
+    }
+  };
+
+  let pid = child.id();
+  // The daemon writes its own log file, but a crash before the tracing
+  // subscriber initializes only reaches stderr, so it is inherited.
+  for attempt in 0..attempts {
+    sleep(poll_interval).await;
+    match child.try_wait() {
+      Ok(Some(status)) => {
+        warn!(
+          screen,
+          pid,
+          ?status,
+          "server daemon exited during startup; channel surfing disabled"
+        );
+        return false;
+      }
+      Ok(None) => {}
+      Err(e) => {
+        warn!(screen, pid, error = %e, "cannot track server daemon");
+      }
+    }
+    if probe_server_health(probe_url, 1, 0).await {
+      info!(screen, pid, "server daemon is up");
+      return true;
+    }
+    debug!(screen, pid, attempt, "waiting for server daemon to bind");
+  }
+
+  warn!(
+    screen,
+    pid,
+    "server daemon did not become healthy on port {server_port} in time"
+  );
+  false
+}
+
 /// Body of the `player-ui` command, shared with the standalone
 /// `livelink-player` binary. `screens`/`streamlink_path`/`mpv_path` come from
 /// the loaded config; `server_port` is the LiveLink server port.
@@ -481,39 +668,16 @@ pub async fn run_player_window(
     })
   };
   if daemon {
-    let server_url = format!("http://localhost:{}/status", server_port);
-    let mut server_up = false;
-    for _ in 0..5 {
-      if reqwest::get(&server_url).await.is_ok() {
-        server_up = true;
-        break;
-      }
-      sleep(Duration::from_millis(500)).await;
-    }
+    let probe_url = health_url(server_port);
+    let mut server_up = probe_server_health(&probe_url, 5, 500).await;
     if !server_up {
-      let daemon_name = std::env::current_exe()
-        .ok()
-        .map(|mut p| {
-          p.set_file_name("livelink-server");
-          p
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("livelink-server"));
-      let _ = Command::new(&daemon_name)
-        .arg("--config-dir")
-        .arg(config_dir)
-        .arg("-P")
-        .arg(server_port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn();
-      for _ in 0..10 {
-        if reqwest::get(&server_url).await.is_ok() {
-          server_up = true;
-          break;
-        }
-        sleep(Duration::from_millis(500)).await;
-      }
+      server_up = spawn_server_daemon(
+        cmd.screen,
+        config_dir,
+        server_port,
+        &probe_url,
+      )
+      .await;
     }
     if !server_up {
       warn!(screen = cmd.screen, "server daemon not reachable on port {server_port}; player will run without channel surfing");
@@ -552,7 +716,7 @@ pub async fn run_player_window(
     server_url: if cmd.no_server {
       None
     } else {
-      Some(format!("http://localhost:{}", server_port))
+      Some(player_server_url(server_port))
     },
     volume: cmd.volume,
     window_maximized: cmd.maximized,
@@ -990,7 +1154,7 @@ Commands::PlayerSeek { seconds, screen } => {
             let active = orchestrator.count_active_streams();
             println!("Server status: running");
             println!("Active streams: {}", active);
-            println!("Use API at http://localhost:{}", 3001);
+            println!("Use API at http://localhost:{}", crate::DEFAULT_SERVER_PORT);
         }
         Commands::Ochs => {
             let favorites = orchestrator.get_favorite_channels();
@@ -1184,6 +1348,90 @@ pub fn parse_cli() -> Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TCP port nothing is bound to, so a probe sees a real connection
+    /// refusal rather than another test's leftover listener.
+    fn free_tcp_port() -> u16 {
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let port = listener.local_addr().unwrap().port();
+      drop(listener);
+      port
+    }
+
+    /// Serve the same router the API serves, via the same `axum::serve` call,
+    /// on a loopback port. The probe must accept what the real server sends,
+    /// and only the real server knows what that is; a hand-written socket
+    /// stub frames headers and body its own way, and whether hyper accepts
+    /// that framing is an accident of the stub rather than a fact about the
+    /// API.
+    async fn spawn_api_server() -> u16 {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let port = listener.local_addr().unwrap().port();
+      let router = crate::api::routes::create_router(
+        fixture_orchestrator(),
+        Some(fixture_transcribe_tx()),
+        None,
+      );
+      tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+      });
+      port
+    }
+
+    fn fixture_transcribe_tx() -> tokio::sync::mpsc::UnboundedSender<(u32, String)> {
+      tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    /// A live orchestrator with no screens, which is all the router needs
+    /// to answer /health.
+    fn fixture_orchestrator() -> Arc<crate::core::orchestrator::Orchestrator> {
+      let (_exit_tx, exit_rx) = tokio::sync::mpsc::channel(1);
+      let (_network_tx, network_rx) = tokio::sync::mpsc::channel(1);
+      crate::core::orchestrator::Orchestrator::new(
+        crate::core::state::OrchestratorConfig {
+          max_streams: 1,
+          ..Default::default()
+        },
+        exit_rx,
+        network_rx,
+      )
+    }
+
+    /// The API's own health route answers 200, so a probe must read `Up`.
+    #[tokio::test]
+    async fn health_probe_accepts_a_200_from_the_health_endpoint() {
+      let port = spawn_api_server().await;
+      let url = format!("http://127.0.0.1:{port}/health");
+      assert_eq!(
+        super::probe_server_health_detail(&url).await,
+        super::HealthProbe::Up,
+      );
+      assert!(super::probe_server_health(&url, 3, 50).await);
+    }
+
+    /// A live server reporting a non-success status is a distinct outcome
+    /// from nothing listening: the probe must not treat it as "server down",
+    /// and must not stall through every retry waiting for a bind that
+    /// already happened.
+    #[tokio::test]
+    async fn health_probe_distinguishes_a_non_success_status() {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let port = listener.local_addr().unwrap().port();
+      let router = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+      );
+      tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+      });
+
+      let url = format!("http://127.0.0.1:{port}/health");
+      assert_eq!(
+        super::probe_server_health_detail(&url).await,
+        super::HealthProbe::HttpError(503),
+      );
+      assert!(!super::probe_server_health(&url, 1, 0).await);
+    }
 
     #[test]
     fn test_parse_stream_list() {
@@ -1403,5 +1651,52 @@ mod tests {
         );
         assert_eq!(subs_target_screens(&[], None, true).unwrap(), vec![0, 1]);
         assert!(subs_target_screens(&[0], None, false).is_err());
+    }
+
+    /// A free port nothing listens on: the probe must call the server down
+    /// instead of inventing a healthy one. This is what the old `/status`
+    /// probe got wrong from the other direction — an unrelated URL made a
+    /// live server look dead.
+    #[tokio::test]
+    async fn health_probe_reports_unavailable_server() {
+        let port = free_tcp_port();
+        let url = format!("http://127.0.0.1:{port}/health");
+        assert!(
+            !super::probe_server_health(&url, 1, 0).await,
+            "a port with no listener must not read as healthy"
+        );
+        assert_eq!(
+            super::probe_server_health_detail(&url).await,
+            super::HealthProbe::Unreachable,
+        );
+    }
+
+    /// The player's server URL is built from the port it was given, so a
+    /// window told `--port 3399` must not silently probe 3001.
+    #[test]
+    fn server_url_follows_the_given_port() {
+        let url = super::player_server_url(3399);
+        assert_eq!(url, "http://localhost:3399");
+    }
+
+    /// Fallback: the spawned daemon binary does not exist under that name in
+    /// the build dir, so the spawn fails and the caller is told the server
+    /// is not up rather than hanging or claiming success.
+    #[tokio::test]
+    async fn daemon_fallback_reports_failure_when_the_child_cannot_start() {
+        let port = free_tcp_port();
+        let probe = format!("http://127.0.0.1:{port}/health");
+        // Point the helper at a path that cannot exist as an executable.
+        let started = super::spawn_server_daemon_from(
+            1,
+            "config",
+            port,
+            &probe,
+            std::path::Path::new("/definitely/not/a/livelink-server-binary"),
+            std::time::Duration::from_millis(50),
+            1,
+        )
+        .await;
+        assert!(!started, "a spawn failure must not read as a live server");
     }
 }
