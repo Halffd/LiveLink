@@ -88,51 +88,6 @@ pub async fn build_orchestrator(
   // its screens registered, and then sits idle, which is the "configured
   // streams never launch" report. `build_orchestrator` promised this in its
   // own docstring but never called it (the helper had no callers).
-  // Forward stream changes to standalone player windows listening on the
-  // control port convention (DEFAULT_BASE_PORT + screen). Without this the
-  // headless daemon owns the queue and marks screens Playing, but a window
-  // never receives `play`, so `livelink-server` alone produces no playback
-  // and no auto-advance: `main.rs` started a forwarder at boot, and this
-  // binary's copied `build_orchestrator` did not inherit it. Best-effort:
-  // no listener on a screen just means there is no player window for it.
-  {
-    let mut stream_changes = orchestrator.subscribe_stream_changes();
-    tokio::spawn(async move {
-      loop {
-        match stream_changes.recv().await {
-          Ok(event) => {
-            let port = crate::player_ui::control::DEFAULT_BASE_PORT
-              .saturating_add(u16::try_from(event.screen).unwrap_or(0));
-            let line = match event.kind {
-              crate::core::orchestrator::StreamChangeKind::Started => {
-                serde_json::json!({ "cmd": "play", "url": event.url }).to_string()
-              }
-              crate::core::orchestrator::StreamChangeKind::Stopped => {
-                serde_json::json!({ "cmd": "stop" }).to_string()
-              }
-            };
-            match crate::player_ui::control::send_command(port, &line).await {
-              Ok(()) => info!(
-                screen = event.screen,
-                kind = ?event.kind,
-                "forwarded stream change to player window"
-              ),
-              Err(e) => debug!(
-                screen = event.screen,
-                error = %e,
-                "no player window listening on control port"
-              ),
-            }
-          }
-          Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-            warn!(skipped = n, "stream change receiver lagged");
-          }
-          Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-      }
-    });
-  }
-
   let screen_configs = orchestrator.config.screens.clone();
   populate_and_autostart(&orchestrator, &screen_configs).await?;
 
