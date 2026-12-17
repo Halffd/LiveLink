@@ -8,6 +8,8 @@ name = "livelink"
 path = "src/lib.rs"
 
 [dependencies]
+# RSS parsing for the nyaa.si provider; already in the lock as a transitive dep.
+quick-xml = "0.39"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -30,6 +32,18 @@ dotenv = "0.15"
 kick-rust = "0.1"
 futures-util = "0.3"
 urlencoding = "2"
+# BitTorrent infohash (SHA-1 over the torrent's bencoded `info` dict), used to
+# hand a local `.torrent` to aria2c as a magnet. 0.6 is already in the lock as
+# a transitive dep, so no new crate enters the tree.
+sha1 = "0.6"
+# Twitch chat is IRC over WebSocket. 0.20 is already in the lock as a
+# transitive dependency, so this adds no new crate to the tree.
+tokio-tungstenite = "0.20"
+
+# BitTorrent source for streaming torrent playback. Optional: the Range
+# server works without it (local files, aria2c resolver), and the heavy
+# dependency chain only builds when the feature is enabled.
+librqbit = { version = "9.1.0", optional = true }
 libc = "0.2"
 webbrowser = "1"
 cpal = "0.15"
@@ -69,3 +83,8 @@ path = "src/bin/livelink-server.rs"
 tokio-test = "0.4"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[features]
+# Enables the librqbit BitTorrent backend behind nyaa_stream's ByteSource
+# trait. Off by default so normal builds stay light.
+torrent = ["dep:librqbit"]

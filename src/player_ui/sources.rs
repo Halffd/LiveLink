@@ -222,9 +222,9 @@ mod tests {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TorrentConfig {
     /// Helper command template. `{url}` is replaced with the magnet URI or
-    /// `.torrent` path; the helper prints the direct stream URL on stdout
-    /// (e.g. `webtorrent-cli {url} --get-url`). Empty disables torrent
-    /// playback.
+    /// `.torrent` path; the helper prints the direct stream URL on stdout.
+    /// Empty disables torrent playback. See docs/TORRENT_DESIGN.md for which
+    /// helpers actually expose that contract.
     pub helper: String,
     /// Seconds to wait for the helper before giving up.
     pub timeout_secs: u64,

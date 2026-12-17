@@ -59,6 +59,33 @@ pub struct PlayerUiSettings {
     pub reading_dictionary_dir: String,
     /// mecab binary used for furigana when the embedded dictionary fails.
     pub reading_mecab_path: String,
+    /// Auto-popup on hover: "off" | "all" | "first" | "pos"
+    /// - off: popup only on click (locked mode)
+    /// - all: every word with a dictionary entry pops up on hover
+    /// - first: only the first content word of the line
+    /// - pos: only words whose POS is a content word (noun/verb/adj/adv)
+    pub word_popup: String,
+    /// Suppress the popup for words rarer than this frequency rank
+    /// (1 = most frequent). 0 disables the filter.
+    pub word_popup_min_frequency: u32,
+    /// Mine a card automatically when a word with a definition is clicked
+    /// (instead of only via the explicit mine button).
+    pub auto_anki: bool,
+    /// Write chat messages to disk in Chatterino's log format.
+    pub chat_logging: bool,
+    /// Directory the chat logs land in. Empty means `<config dir>/logs/chat`.
+    pub chat_log_path: String,
+    /// Chat log timestamp format: "hh:mm:ss" | "hh:mm:ss zzz" | "disable".
+    pub chat_log_timestamp: String,
+    /// Split a channel's log per stream session.
+    pub chat_log_per_stream: bool,
+    /// Prefer the provider's own message timestamp over the local clock.
+    pub chat_log_provider_timestamps: bool,
+    /// Open chat for a screen's channels without a click, when the media is
+    /// on Twitch or Kick.
+    pub chat_auto_join: bool,
+    /// Maximum simultaneously open chat tabs.
+    pub chat_max_tabs: usize,
     /// AnkiConnect base URL for SRS mining
     pub srs_url: String,
     /// Target deck for mined cards
@@ -114,10 +141,24 @@ pub struct PlayerUiSettings {
     pub whisper_subs_key: String,
     /// Torrent/magnet streaming helper. A shell command template where
     /// {url} becomes the magnet URI or .torrent path and stdout is the
-    /// direct stream URL, e.g. `webtorrent-cli {url} --get-url`. Empty
-    /// disables torrent/magnet playback.
+    /// direct stream URL. Empty disables torrent/magnet playback.
+    ///
+    /// No helper is nameable yet: see docs/TORRENT_DESIGN.md for why each
+    /// candidate was rejected and what a real contract requires.
     #[serde(default)]
     pub torrent_helper: String,
+    /// Resolve torrents/magnets through `aria2c`'s JSON-RPC instead of a
+    /// shell helper. Default: on, because aria2 is the only candidate with
+    /// a contract that yields an HTTP URL (see docs/TORRENT_DESIGN.md).
+    #[serde(default)]
+    pub torrent_aria2: bool,
+    /// aria2c RPC port. Default 6800, aria2c's own.
+    #[serde(default)]
+    pub torrent_aria2_port: u16,
+    /// aria2c RPC secret, when the daemon runs with `--rpc-secret`. Empty
+    /// means no secret.
+    #[serde(default)]
+    pub torrent_aria2_secret: String,
     /// AniList access token used for anime-list synchronization.
     #[serde(default)]
     pub anilist_token: String,
@@ -162,6 +203,16 @@ impl Default for PlayerUiSettings {
             volume: 100,
             reading_dictionary_dir: String::new(),
             reading_mecab_path: "mecab".to_string(),
+            word_popup: "all".to_string(),
+            word_popup_min_frequency: 0,
+            auto_anki: false,
+            chat_logging: false,
+            chat_log_path: String::new(),
+            chat_log_timestamp: "hh:mm:ss".to_string(),
+            chat_log_per_stream: false,
+            chat_log_provider_timestamps: false,
+            chat_auto_join: true,
+            chat_max_tabs: 4,
             srs_url: "http://localhost:8765".to_string(),
             srs_deck: "LiveLink".to_string(),
             srs_model: "Basic".to_string(),
@@ -188,6 +239,9 @@ impl Default for PlayerUiSettings {
             whisper_subs_url: String::new(),
             whisper_subs_key: String::new(),
             torrent_helper: String::new(),
+            torrent_aria2: true,
+            torrent_aria2_port: 6800,
+            torrent_aria2_secret: String::new(),
             anilist_token: String::new(),
             mal_client_id: String::new(),
             mal_token: String::new(),

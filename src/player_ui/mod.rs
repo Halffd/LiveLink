@@ -6,11 +6,15 @@
 pub mod app;
 pub mod browser;
 pub mod control;
+pub mod nyaa_stream;
 pub mod external;
 pub mod hotkeys;
 pub mod library;
 pub mod reading;
+pub mod chat;
 pub mod sources;
+pub mod torrent;
+pub mod nyaa;
 pub mod settings;
 pub mod srs;
 pub mod subtitle;
@@ -83,6 +87,7 @@ pub fn default_screen_config(screen: u32) -> ScreenConfig {
         refresh: 0,
         auto_start: false,
         skip_watched_streams: None,
+        player_type: None,
     }
 }
 

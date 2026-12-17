@@ -90,6 +90,8 @@ impl Token {
 pub fn annotate(text: &str) -> String {
     if contains_japanese(text) {
         process_text_with_furigana(text)
+    } else if contains_hangul(text) {
+        process_text_with_romanization(text)
     } else if contains_chinese(text) {
         process_text_with_pinyin(text)
     } else {
@@ -416,6 +418,11 @@ fn mecab_tokens_raw(bin: &Path, text: &str) -> Option<String> {
 /// [`tokenize`] is kept as an adapter because the string-annotation path
 /// only wants surface + reading.
 pub fn tokenize_detailed(text: &str) -> Vec<Token> {
+    // Hangul is segmented by block and romanized deterministically: it needs
+    // no backend, so a Korean line works even when ipadic failed to build.
+    if contains_hangul(text) {
+        return tokenize_hangul(text);
+    }
     match backend() {
         Some(Backend::Lindera(segmenter)) => {
             let mut worker = segmenter.new_worker();
@@ -579,6 +586,121 @@ pub fn contains_chinese(text: &str) -> bool {
     text.chars().any(is_hanzi)
 }
 
+fn is_hangul_syllable(ch: char) -> bool {
+    matches!(ch, '\u{AC00}'..='\u{D7A3}')
+}
+
+fn is_hangul_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{FFA0}'..='\u{FFDC}')
+}
+
+pub fn contains_hangul(text: &str) -> bool {
+    text.chars().any(|c| is_hangul_syllable(c) || is_hangul_jamo(c))
+}
+
+/// Revised Romanization (국립국어원) of one hangul syllable block.
+///
+/// Consonants before a vowel, consonants in `ll` position, and the special
+/// assimilation rules that fire only in word-final position are the parts a
+/// reader of romanized Korean actually depends on. This is deterministic per
+/// block, so no dictionary is needed — unlike Japanese, hangul already
+/// encodes its own pronunciation.
+fn romanize_hangul_syllable(syllable: char) -> String {
+    const CHOSEONG: [&str; 19] = [
+        "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h",
+    ];
+    const JUNGSEONG: [&str; 21] = [
+        "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "weo", "we",
+        "wi", "yu", "eu", "ui", "i",
+    ];
+    // Index = jongseong (final consonant). Only the four that change
+    // pronunciation in real Korean words matter for a reading layer: ㅇ→ng,
+    // ㅎ→t in the 쓰기 position, and the double finals cluster as their
+    // representative. Index 21 (ㅇ) must be "ng" — 공 is "gong".
+    const JONGSEONG: [&str; 28] = [
+        "", "k", "kk", "ks", "n", "nj", "nh", "t", "l", "lg", "lm", "lb", "ls", "lt", "lp", "lh",
+        "m", "p", "ps", "t", "t", "ng", "ng", "t", "t", "ng", "t", "ng",
+    ];
+
+    let code = syllable as u32;
+    if !(0xAC00..=0xD7A3).contains(&code) {
+        return syllable.to_string();
+    }
+    let index = code - 0xAC00;
+    let choseong = (index / 588) as usize;
+    let jungseong = ((index % 588) / 28) as usize;
+    let jongseong = (index % 28) as usize;
+
+    format!(
+        "{}{}{}",
+        CHOSEONG[choseong], JUNGSEONG[jungseong], JONGSEONG[jongseong]
+    )
+}
+
+/// Romanize hangul into ruby annotations of the same `base（reading）` shape
+/// the Japanese and Chinese paths produce, so every consumer treats all
+/// three scripts identically.
+pub fn process_text_with_romanization(text: &str) -> String {
+    if !contains_hangul(text) {
+        return text.to_string();
+    }
+
+    let mut result = String::with_capacity(text.len() * 3);
+    for ch in text.chars() {
+        if !is_hangul_syllable(ch) && !is_hangul_jamo(ch) {
+            result.push(ch);
+            continue;
+        }
+        let reading = romanize_hangul_syllable(ch);
+        if reading.is_empty() || reading == ch.to_string() {
+            result.push(ch);
+        } else {
+            result.push_str(&format!("{}（{}）", ch, reading));
+        }
+    }
+    result
+}
+
+/// Tokenize hangul as one token per syllable block, reading = its Revised
+/// Romanization. Kept alongside the ipadic path so the reading panel and
+/// `/tokenize` handle a Korean line through the same `Token` type.
+pub fn tokenize_hangul(text: &str) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut plain = String::new();
+    for ch in text.chars() {
+        if !is_hangul_syllable(ch) && !is_hangul_jamo(ch) {
+            plain.push(ch);
+            continue;
+        }
+        // Flush the non-hangul run first: the panel relies on plain segments
+        // for spaces and ASCII, exactly as the ipadic path emits them.
+        if !plain.is_empty() {
+            tokens.push(Token {
+                surface: std::mem::take(&mut plain),
+                reading: None,
+                base: None,
+                pos: None,
+            });
+        }
+        let reading = romanize_hangul_syllable(ch);
+        tokens.push(Token {
+            surface: ch.to_string(),
+            reading: Some(reading),
+            base: None,
+            pos: None,
+        });
+    }
+    if !plain.is_empty() {
+        tokens.push(Token {
+            surface: plain,
+            reading: None,
+            base: None,
+            pos: None,
+        });
+    }
+    tokens
+}
+
 pub fn process_text_with_pinyin(text: &str) -> String {
     use pinyin::ToPinyin;
 
@@ -664,6 +786,82 @@ pub fn parse_tokens_detailed(text: &str) -> Vec<RubySegment> {
         .collect()
 }
 
+/// Which words a hover popup may show, given the widget's configured mode.
+/// `line` is the whole subtitle line's tokens, `index` this token's place in
+/// it, because "first word" and "content word only" are line-relative rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupScope {
+    /// Only an explicit click opens the popup.
+    Off,
+    /// Every word with a dictionary entry.
+    All,
+    /// Only the first content word of the line.
+    First,
+    /// Only content words (nouns, verbs, adjectives, adverbs).
+    Pos,
+}
+
+impl PopupScope {
+    /// Parse the persisted setting. Anything unrecognized is `All`, which is
+    /// the pre-existing behavior, so a typo cannot silently disable popups.
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "click" => PopupScope::Off,
+            "first" => PopupScope::First,
+            "pos" => PopupScope::Pos,
+            _ => PopupScope::All,
+        }
+    }
+}
+
+/// True when the POS tag marks a content word rather than a function word or
+/// punctuation. Japanese POS tags are japanese-prefixed; Korean/Chinese paths
+/// carry no POS and are treated as content words (their tokens are already
+/// single blocks with no function-word split).
+fn is_content_pos(pos: Option<&str>) -> bool {
+    match pos {
+        None => true,
+        Some(p) => {
+            const FUNCTION_PREFIXES: [&str; 6] =
+                ["助詞", "助動詞", "記号", "補助記号", "接続詞", "感動詞"];
+            !FUNCTION_PREFIXES
+                .iter()
+                .any(|class| p.starts_with(class))
+        }
+    }
+}
+
+/// Decide whether this token may trigger a hover popup.
+pub fn popup_allows(
+    scope: PopupScope,
+    token: &Token,
+    line: &[Token],
+    index: usize,
+) -> bool {
+    match scope {
+        PopupScope::Off => false,
+        PopupScope::All => true,
+        PopupScope::First => {
+            // The first token that is not punctuation or whitespace.
+            line.iter()
+                .position(|t| t.is_lookupable())
+                .is_some_and(|first| first == index)
+        }
+        PopupScope::Pos => is_content_pos(token.pos.as_deref()) && token.is_lookupable(),
+    }
+}
+
+/// True when the entry's rank clears `min_frequency` (lower = more common).
+/// `min_frequency == 0` disables the gate, and an entry with no rank always
+/// clears it — a missing rank is not evidence the word is rare.
+pub fn popup_clears_frequency(def: &Definition, min_frequency: u32) -> bool {
+    min_frequency == 0
+        || match def.frequency {
+            Some(rank) => rank <= min_frequency,
+            None => true,
+        }
+}
+
 /// A dictionary entry for one lookup key.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Definition {
@@ -673,6 +871,10 @@ pub struct Definition {
     pub reading: Option<String>,
     /// One or more glosses.
     pub meanings: Vec<String>,
+    /// Frequency rank, lower = more common. `None` when the dictionary
+    /// entry carries no rank, so legacy three-column dictionaries stay
+    /// valid and simply never suppress a popup.
+    pub frequency: Option<u32>,
 }
 
 /// A local dictionary: `key\treading\tmeaning|meaning` per line.
@@ -719,6 +921,12 @@ impl Dictionary {
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .collect();
+            // Optional 4th column: a frequency rank, lower = more common.
+            // A dictionary without it still parses: the rank is None and
+            // never suppresses a popup.
+            let frequency = fields
+                .next()
+                .and_then(|f| f.trim().parse::<u32>().ok());
             if key.is_empty() {
                 continue;
             }
@@ -728,6 +936,7 @@ impl Dictionary {
                     term: key.to_string(),
                     reading: reading.map(str::to_string),
                     meanings,
+                    frequency,
                 },
             );
         }
@@ -1079,5 +1288,198 @@ mod tests {
                 reading: "にっぽんご".into(),
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod hangul_tests {
+    use super::*;
+
+    /// The panel paints one Word segment per block with its romanization:
+    /// this is what the furigana layer draws above each syllable.
+    #[test]
+    fn parse_tokens_detailed_romanizes_each_block() {
+        let segments = parse_tokens_detailed("한국어를 공부하고 있어요");
+        let blocks: Vec<(&str, &str)> = segments
+            .iter()
+            .filter_map(|s| match s {
+                RubySegment::Word(t) => Some((t.surface.as_str(), t.reading.as_deref().unwrap_or(""))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                ("한", "han"),
+                ("국", "guk"),
+                ("어", "eo"),
+                ("를", "reul"),
+                ("공", "gong"),
+                ("부", "bu"),
+                ("하", "ha"),
+                ("고", "go"),
+                ("있", "it"),
+                ("어", "eo"),
+                ("요", "yo"),
+            ]
+        );
+    }
+
+    /// Non-hangul runs stay plain so spaces/ASCII never get a reading.
+    #[test]
+    fn hangul_line_spaces_stay_plain() {
+        let segments = parse_tokens_detailed("한국 어");
+        assert!(
+            segments.iter().any(|s| matches!(s, RubySegment::Plain(p) if p.contains(' '))),
+            "no plain segment for the space"
+        );
+    }
+
+    /// `annotate` is the string path used anywhere the panel falls back to
+    /// annotated text; it must use the paren form, like furigana and pinyin.
+    #[test]
+    fn annotate_uses_paren_form_for_hangul() {
+        assert_eq!(
+            annotate("한국어를 공부해요"),
+            "한（han）국（guk）어（eo）를（reul） 공（gong）부（bu）해（hae）요（yo）"
+        );
+    }
+
+    /// A mixed line must not be claimed by the Japanese path.
+    #[test]
+    fn hangul_is_not_japanese() {
+        assert!(!contains_japanese("한국어"));
+        assert!(contains_hangul("한국어"));
+        assert!(!contains_chinese("한국어"));
+    }
+}
+
+#[cfg(test)]
+mod popup_policy_tests {
+    use super::*;
+
+    fn word(surface: &str, pos: Option<&str>) -> Token {
+        Token {
+            surface: surface.to_string(),
+            reading: None,
+            base: None,
+            pos: pos.map(str::to_string),
+        }
+    }
+
+    /// A Japanese line tokenizes with particles; "first word" must skip them
+    /// rather than pop on は.
+    #[test]
+    fn first_word_skips_particles_and_punctuation() {
+        let line = vec![
+            word("、", Some("補助記号")),
+            word("猫", Some("名詞")),
+            word("は", Some("助詞")),
+            word("好き", Some("動詞")),
+        ];
+        // is_lookupable consults POS, so the particle is excluded from the
+        // "first content word" computation.
+        assert!(popup_allows(PopupScope::First, &line[1], &line, 1));
+        assert!(!popup_allows(PopupScope::First, &line[3], &line, 3));
+        // An index that is not the first content word never pops, even if
+        // the token itself is content.
+        assert!(!popup_allows(PopupScope::First, &line[1], &line, 0));
+    }
+
+    /// Content-word mode drops particles and auxiliaries but keeps nouns,
+    /// verbs, adjectives and adverbs.
+    #[test]
+    fn pos_mode_keeps_content_words_only() {
+        let noun = word("犬", Some("名詞"));
+        let particle = word("を", Some("助詞"));
+        let verb = word("食べる", Some("動詞"));
+        let line = vec![noun.clone(), particle.clone(), verb.clone()];
+        let mut idx = 0;
+        assert!(popup_allows(PopupScope::Pos, &noun, &line, idx));
+        idx = 1;
+        assert!(!popup_allows(PopupScope::Pos, &particle, &line, idx));
+        idx = 2;
+        assert!(popup_allows(PopupScope::Pos, &verb, &line, idx));
+    }
+
+    /// A token with no POS (the Korean path) is treated as content, because
+    /// hangul romanization carries no function-word split to filter on.
+    #[test]
+    fn pos_mode_keeps_tokens_without_pos() {
+        let token = word("한", None);
+        assert!(popup_allows(PopupScope::Pos, &token, &[], 0));
+    }
+
+    #[test]
+    fn off_mode_never_pops_on_hover() {
+        assert!(!popup_allows(PopupScope::Off, &word("犬", Some("名詞")), &[], 0));
+    }
+
+    /// The setting string maps to the scope; anything unrecognized is `All`,
+    /// which is the pre-existing behavior, so a typo cannot blind the user.
+    #[test]
+    fn unknown_scope_setting_falls_back_to_all() {
+        assert_eq!(PopupScope::from_setting("all"), PopupScope::All);
+        assert_eq!(PopupScope::from_setting("ALL"), PopupScope::All);
+        assert_eq!(PopupScope::from_setting("first"), PopupScope::First);
+        assert_eq!(PopupScope::from_setting("pos"), PopupScope::Pos);
+        assert_eq!(PopupScope::from_setting("off"), PopupScope::Off);
+        assert_eq!(PopupScope::from_setting("click"), PopupScope::Off);
+        assert_eq!(PopupScope::from_setting("typo"), PopupScope::All);
+        assert_eq!(PopupScope::from_setting(""), PopupScope::All);
+    }
+
+    #[test]
+    fn frequency_gate_only_suppresses_known_ranks() {
+        let common = Definition {
+            term: "犬".to_string(),
+            reading: None,
+            meanings: vec!["dog".to_string()],
+            frequency: Some(500),
+        };
+        let rare = Definition {
+            term: "憂鬱".to_string(),
+            reading: None,
+            meanings: vec!["melancholy".to_string()],
+            frequency: Some(9000),
+        };
+        let unranked = Definition {
+            term: "猫".to_string(),
+            reading: None,
+            meanings: vec!["cat".to_string()],
+            frequency: None,
+        };
+
+        // 0 disables the gate entirely.
+        assert!(popup_clears_frequency(&common, 0));
+        assert!(popup_clears_frequency(&rare, 0));
+        // Rank <= threshold passes, above fails.
+        assert!(popup_clears_frequency(&common, 500));
+        assert!(popup_clears_frequency(&common, 1000));
+        assert!(!popup_clears_frequency(&rare, 1000));
+        // A missing rank is not evidence of rarity.
+        assert!(popup_clears_frequency(&unranked, 1));
+    }
+
+    /// A dictionary without a frequency column must still parse, and the rank
+    /// must be absent rather than a fabricated zero (which would read as
+    /// "most common word in the language").
+    #[test]
+    fn tsv_without_frequency_column_leaves_rank_none() {
+        let dict = Dictionary::from_tsv("犬\tいぬ\tdog|canine\n");
+        let probe = word("犬", Some("名詞"));
+        let def = dict.lookup(&probe).expect("entry parsed");
+        assert_eq!(def.frequency, None);
+        assert_eq!(def.meanings, vec!["dog", "canine"]);
+    }
+
+    /// The optional fourth column is the rank.
+    #[test]
+    fn tsv_with_frequency_column_reads_rank() {
+        let dict = Dictionary::from_tsv("犬\tいぬ\tdog\t500\n憂鬱\tゆううつ\tmelancholy\t9000\n");
+        let dog = word("犬", Some("名詞"));
+        let melancholy = word("憂鬱", Some("名詞"));
+        assert_eq!(dict.lookup(&dog).unwrap().frequency, Some(500));
+        assert_eq!(dict.lookup(&melancholy).unwrap().frequency, Some(9000));
     }
 }
